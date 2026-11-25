@@ -27,12 +27,49 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import "FlycutPasteKey.h"
 #import "FlycutListPanel.h"
+#import "FlycutAccountShareService.h"
 #import <Carbon/Carbon.h>
 
 @interface AppController () <FlycutListControllerDelegate>
 -(NSArray *)listCommandItems;
 -(bool)pasteClipping:(FlycutClipping *)clipping fromList:(FlycutList)list;
 -(bool)pasteFavoriteAtPosition:(int)position;
+@end
+
+// FlycutOperator answers the account-share engine's filter question
+// (-mayShareClipping:ofType:fromAvailableTypes:, declared in FlycutOperator.h);
+// the conformance is stated here so FlycutOperator.h needs no engine header.
+@interface FlycutOperator (AccountShareFilter) <FlycutAccountShareFilter>
+@end
+
+// The accounts this one sends its copies to and receives copies from (General
+// pane, "Send" and "Receive"), by GeneratedUID.
+static NSString *const FlycutShareSendKey = @"shareClippingsSendAccountIDs";
+static NSString *const FlycutShareReceiveKey = @"shareClippingsReceiveAccountIDs";
+
+@interface AppController () <FlycutAccountShareServiceDelegate>
+-(void)setUpAccountSharing;
+-(void)accountSessionDidBecomeActive:(NSNotification *)notification;
+-(void)accountSessionDidResignActive:(NSNotification *)notification;
+-(void)noteAccountSharePasteboardAtLaunch;
+-(BOOL)mayPutSharedClippingOnPasteboard;
+-(void)updateAccountSharePickupPause;
+-(void)accountSharingDefaultsDidChange:(NSNotification *)notification;
+-(IBAction)toggleShareClippingsAcrossAccounts:(id)sender;
+-(IBAction)toggleSendToAccount:(id)sender;
+-(IBAction)toggleReceiveFromAccount:(id)sender;
+-(void)toggleShareAccount:(id)sender forKey:(NSString *)key;
+-(NSArray *)accountShareLoginAccounts;
+-(NSArray *)accountShareChosenUIDsForKey:(NSString *)key;
+-(NSArray *)accountShareStoredIDsForKey:(NSString *)key;
+-(void)passAccountShareChoice;
+-(void)passAccountShareChoiceForAccounts:(NSArray *)accounts;
+-(NSArray *)accountShareChosenUIDsForKey:(NSString *)key accounts:(NSArray *)accounts;
+-(void)updateAccountSharingRows;
+-(NSString *)accountSharingStatusText;
+-(void)updateAccountSharingStatus;
+-(void)buildGeneralAccountSharingSection;
+-(void)rebuildAccountSharingSectionIfUnread;
 @end
 
 @interface AppController ()
@@ -526,6 +563,17 @@ static const NSUInteger kPasteTargetActivationCheckLimit = 6;
         // manager that otherwise never touches the network.
         [NSNumber numberWithBool:NO],
         @"downloadAnimatedGIFs",
+        // Off by default: copies leave the account only when its user turns
+        // this on.
+        [NSNumber numberWithBool:NO],
+        @"shareClippingsAcrossAccounts",
+        // The accounts this one sends its copies to and receives copies from,
+        // chosen in the list below that checkbox (by GeneratedUID); none by
+        // default.
+        [NSArray array],
+        @"shareClippingsSendAccountIDs",
+        [NSArray array],
+        @"shareClippingsReceiveAccountIDs",
         nil]];
 
 	clipboardReadQueue = dispatch_queue_create("com.Flycut.clipboardReadQueue", DISPATCH_QUEUE_SERIAL);
@@ -539,7 +587,14 @@ static const NSUInteger kPasteTargetActivationCheckLimit = 6;
 
 	[FlycutMenuIcon registerColorDefaults:[NSUserDefaults standardUserDefaults]];
 
-	return [super init];
+	self = [super init];
+	if (self != nil) {
+		// Nothing on the pasteboard may be replaced by a shared copy until launch
+		// or a session change says so (-noteAccountSharePasteboardAtLaunch).
+		accountSharePasteboardMark = -1;
+		accountShareKeptGeneration = -1;
+	}
+	return self;
 }
 
 - (void)openAccessibilitySettings {
@@ -692,6 +747,7 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 	[self buildGeneralPermissionsPreferenceRow];
 	[self buildGeneralAccessibilityLabels];
 	[self buildGeneralPasswordOptionStates];
+	[self buildGeneralAccountSharingSection];
 	[self loadHotkeyRecorderCombos];
 
 	// Initialize the FlycutOperator
@@ -747,6 +803,7 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 	srTransformer = [[[SRKeyCodeTransformer alloc] init] retain];
     pbBlockCount = [[NSNumber numberWithInt:0] retain];
     [pollPBTimer fire];
+	[self setUpAccountSharing];
     
     
     // Check if the app is registered as a login item
@@ -1020,6 +1077,8 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
         [pbCount release];
         pbCount = [[NSNumber numberWithInt:[jcPasteboard changeCount]] retain];
     }
+    // Nothing comes in from other accounts while paused either.
+    [self updateAccountSharePickupPause];
 
     [self updateMenuBarIcon];
     [self updateClipboardTrackingMenuItem];
@@ -1215,8 +1274,9 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
     return row;
 }
 
-// Makes the General pane taller by grow points at its bottom. The tab view is
-// as tall as the tallest pane, and the General box is tied to it on every
+// Makes the General pane taller by grow points at its bottom (shorter for a
+// negative value: the sharing note gives back the line it took). The tab view
+// is as tall as the tallest pane, and the General box is tied to it on every
 // side; the other panes keep their height at its bottom. UKPrefsPanel fits the
 // window to the box when the pane changes; if it already fitted the window to
 // this pane, the window follows now.
@@ -1234,7 +1294,7 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 					if ([tab view] == item)
 						tabs = (NSTabView *)view;
 	}
-	if (grow <= 0 || ![box isKindOfClass:[NSBox class]] || item == nil || tabs == nil)
+	if (grow == 0 || ![box isKindOfClass:[NSBox class]] || item == nil || tabs == nil)
 		return;
 	CGFloat boxHeight = NSHeight([box frame]);
 	[tabs setFrameSize:NSMakeSize(NSWidth([tabs frame]), NSHeight([tabs frame]) + grow)];
@@ -1306,6 +1366,382 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
         y = 8;
     }
     [row setFrameOrigin:NSMakePoint(NSMinX([row frame]), y)];
+}
+
+#pragma mark - Sharing with other accounts
+
+static void FlycutCollectPaneLeaves(NSView *container, NSView *pane, BOOL inAppearance, CGFloat *leftmost, CGFloat *rightmost,
+                                    NSMutableArray *leaves);
+
+// Where the sharing section's lines end: where the width rule
+// (-fitPreferencesWindowWidth) ends General's fixed content, measured the same
+// way before any view of the section is added. The window is never narrower,
+// and no width of the pane changes it, so the section keeps its place and its
+// width when the window is fitted, and a section built again later gets the
+// same edge. Without such content it ends with the reference checkbox.
+static CGFloat FlycutAccountSharingRightEdge(NSView *pane, NSControl *reference)
+{
+	CGFloat leftmost = CGFLOAT_MAX, rightmost = 0.0;
+	FlycutCollectPaneLeaves(pane, pane, NO, &leftmost, &rightmost, [NSMutableArray array]);
+	return rightmost > 0.0 ? rightmost : NSMaxX([reference alignmentRectForFrame:[reference frame]]);
+}
+
+// Where the fields above the sharing section end: the right edge (alignment
+// rect) of the controls General's Restore Default arrows stand beside, the
+// text fields, folder buttons and number fields, the rightmost of them. Each
+// arrow counts, shown or not, with the control nearest to its left on its
+// line; 0 without arrows.
+static CGFloat FlycutRestoreArrowFieldsMaxX(NSView *pane)
+{
+	CGFloat leftmost = CGFLOAT_MAX, rightmost = 0.0, maxX = 0.0;
+	NSMutableArray *leaves = [NSMutableArray array];
+	FlycutCollectPaneLeaves(pane, pane, NO, &leftmost, &rightmost, leaves);
+	for (NSView *arrow in leaves) {
+		if (![[arrow identifier] hasPrefix:@"restoreDefault"])
+			continue;
+		NSRect frame = [pane convertRect:[arrow frame] fromView:[arrow superview]];
+		for (NSView *view in leaves) {
+			if ([[view identifier] hasPrefix:@"restoreDefault"])
+				continue;
+			NSRect edges = [pane convertRect:[view alignmentRectForFrame:[view frame]] fromView:[view superview]];
+			if (NSMaxX(edges) <= NSMinX(frame) && NSMinY(edges) < NSMidY(frame) && NSMidY(frame) < NSMaxY(edges))
+				maxX = MAX(maxX, NSMaxX(edges));
+		}
+	}
+	return maxX;
+}
+
+// Runs once at launch, after the pasteboard state exists. The service is made
+// whether sharing is on or not, so the checkbox can start it; it runs only
+// while the setting is on.
+-(void)setUpAccountSharing
+{
+	if (accountShareService == nil) {
+		FlycutAccountShare *engine = [[[FlycutAccountShare alloc]
+			initWithSharedRoot:[FlycutAccountShareService sharedRootPath] ownUID:getuid() ownerLookup:nil clock:nil] autorelease];
+		[engine setFilter:flycutOperator];
+		accountShareService = [[FlycutAccountShareService alloc] initWithEngine:engine
+			accounts:^NSArray<NSNumber *> *{ return [FlycutAccountShareService localLoginAccountUIDs]; }
+			sessionIsActive:^BOOL { return [FlycutAccountShareService currentSessionIsOnConsole]; }];
+		[accountShareService setDelegate:self];
+	}
+	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+														   selector:@selector(accountSessionDidBecomeActive:)
+															   name:NSWorkspaceSessionDidBecomeActiveNotification
+															 object:nil];
+	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+														   selector:@selector(accountSessionDidResignActive:)
+															   name:NSWorkspaceSessionDidResignActiveNotification
+															 object:nil];
+	// Diagnostics mode lists copies by type only: nothing is taken in with content
+	// while it is on, so it holds pickup from the first one on.
+	[[NSNotificationCenter defaultCenter] addObserver:self
+											 selector:@selector(accountSharingDefaultsDidChange:)
+												 name:NSUserDefaultsDidChangeNotification
+											   object:nil];
+	[self updateAccountSharePickupPause];
+	[self noteAccountSharePasteboardAtLaunch];
+	// Sharing is off: an inbox left over from a delete that failed (or from
+	// a crash) goes now.
+	if (![[NSUserDefaults standardUserDefaults] boolForKey:@"shareClippingsAcrossAccounts"])
+		[accountShareService wipeLeftoverInbox];
+	// Sharing starts with the stored choice once the accounts can be looked up.
+	accountShareChoicePending = YES;
+	[self passAccountShareChoice];
+}
+
+// Passes the accounts to send to and to receive from on to the service and, if
+// sharing is on and was waiting for them since launch, starts it. Does nothing
+// while they cannot be told (the account lookup fails): the service keeps what
+// it has, so a failed account lookup wipes and withdraws nothing, and sharing
+// that waits runs neither with no account nor with every account.
+-(void)passAccountShareChoice
+{
+	[self passAccountShareChoiceForAccounts:[self accountShareLoginAccounts]];
+}
+
+// The same for one account lookup (nil: it failed, nothing is passed on): both
+// lists come from it, so a click and what it passes on cannot disagree.
+-(void)passAccountShareChoiceForAccounts:(NSArray *)accounts
+{
+	if (accounts == nil)
+		return;
+	[accountShareService setSendAccountUIDs:[self accountShareChosenUIDsForKey:FlycutShareSendKey accounts:accounts]
+						 receiveAccountUIDs:[self accountShareChosenUIDsForKey:FlycutShareReceiveKey accounts:accounts]];
+	if (accountShareChoicePending) {
+		accountShareChoicePending = NO;
+		if ([[NSUserDefaults standardUserDefaults] boolForKey:@"shareClippingsAcrossAccounts"])
+			[accountShareService start];
+	}
+}
+
+// Diagnostics mode lists copies by type only, and paused tracking takes nothing
+// in: either way pickup waits, the copies stay in the inbox.
+-(void)updateAccountSharePickupPause
+{
+	[accountShareService setPickupPaused:[[NSUserDefaults standardUserDefaults] boolForKey:@"revealPasteboardTypes"]
+		|| [flycutOperator storeDisabled]];
+}
+
+// A shared copy replaces only plain text on return: the history gives back the
+// text, never a file, a picture or the formatting. A source app's name tag counts
+// as plain text.
+static BOOL FlycutTypesAreOnlyPlainText(NSArray *types)
+{
+	NSSet *plain = [NSSet setWithArray:@[NSPasteboardTypeString, @"public.utf16-external-plain-text",
+	                                    @"public.utf16-plain-text", @"public.plain-text", @"NSStringPboardType",
+	                                    @"org.nspasteboard.source"]];
+	return [types count] > 0 && [[NSSet setWithArray:types] isSubsetOfSet:plain];
+}
+
+// What is on the pasteboard when Flycut starts was never captured (-pollPB:
+// starts after it), so a shared copy may only replace an empty pasteboard.
+-(void)noteAccountSharePasteboardAtLaunch
+{
+	NSInteger now = [jcPasteboard changeCount];
+	accountSharePasteboardMark = now;
+	accountShareKeptGeneration = [[jcPasteboard types] count] == 0 ? now : -1;
+}
+
+// A shared copy may go on the pasteboard only if tracking runs, no paste is in
+// progress and the pasteboard still holds what it held when the session left
+// the console (or at launch), and that is something Flycut keeps: the last
+// copy it took into the history or a clipping it put there itself (at launch:
+// nothing). A copy it skipped (password manager), made while paused, recorded
+// only by its type, a picture or a clipboard put back after a cancelled paste
+// stays, as does anything copied after the session left.
+-(BOOL)mayPutSharedClippingOnPasteboard
+{
+	NSInteger now = [jcPasteboard changeCount];
+	return ![flycutOperator storeDisabled] && currentPasteTransaction == nil
+		&& now == accountSharePasteboardMark && now == accountShareKeptGeneration;
+}
+
+// The other login accounts of this Mac for the list in Preferences, @{uid,
+// name, guid}; nil while the lookup fails.
+-(NSArray *)accountShareLoginAccounts
+{
+	NSArray *accounts = [FlycutAccountShareService localLoginAccounts];
+	if (accounts == nil)
+		return nil;
+	NSMutableArray *others = [NSMutableArray array];
+	for (NSDictionary *account in accounts)
+		if ([[account objectForKey:@"uid"] unsignedIntValue] != getuid())
+			[others addObject:account];
+	return others;
+}
+
+// The accounts checked in one column of that list (Send or Receive), stored by
+// GeneratedUID (only on this Mac): an account that later gets a deleted
+// account's UID is not chosen with it.
+-(NSArray *)accountShareStoredIDsForKey:(NSString *)key
+{
+	NSMutableArray *chosen = [NSMutableArray array];
+	id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+	if ([stored isKindOfClass:[NSArray class]])
+		for (id guid in stored)
+			if ([guid isKindOfClass:[NSString class]] && [guid length] > 0 && ![chosen containsObject:guid])
+				[chosen addObject:guid];
+	return chosen;
+}
+
+// The UIDs of the login accounts that are checked in one column now, for the
+// service; nil while that cannot be told (the account lookup fails).
+-(NSArray *)accountShareChosenUIDsForKey:(NSString *)key
+{
+	return [self accountShareChosenUIDsForKey:key accounts:[self accountShareLoginAccounts]];
+}
+
+// The same from one account lookup (nil: it failed).
+-(NSArray *)accountShareChosenUIDsForKey:(NSString *)key accounts:(NSArray *)accounts
+{
+	if (accounts == nil)
+		return nil;
+	NSArray *ids = [self accountShareStoredIDsForKey:key];
+	NSMutableArray *chosen = [NSMutableArray array];
+	for (NSDictionary *account in accounts) {
+		NSString *guid = [account objectForKey:@"guid"];
+		if ([guid length] > 0 && [ids containsObject:guid] && ![chosen containsObject:[account objectForKey:@"uid"]])
+			[chosen addObject:[account objectForKey:@"uid"]];
+	}
+	[chosen sortUsingSelector:@selector(compare:)];
+	return chosen;
+}
+
+// A Send or Receive checkbox of an account: its tag is the account's UID,
+// which finds the account; its GeneratedUID is what is stored, in that
+// column's list. One account lookup serves the click: the GeneratedUID and
+// both lists passed on come from it, so once the account is found the click
+// always reaches the service; a later lookup that fails cannot leave the
+// checkbox and the stored list saying what the service does not do.
+-(void)toggleShareAccount:(id)sender forKey:(NSString *)key
+{
+	uid_t uid = (uid_t)[sender tag];
+	NSArray *accounts = [self accountShareLoginAccounts];
+	NSString *guid = nil;
+	for (NSDictionary *account in accounts)
+		if ([[account objectForKey:@"uid"] unsignedIntValue] == uid && [[account objectForKey:@"guid"] length] > 0)
+			guid = [account objectForKey:@"guid"];
+	if (guid == nil) {
+		// Nothing can be stored for this checkbox (its account is gone, has
+		// no GeneratedUID or cannot be looked up now): the click is undone
+		// and the list shows the stored choice again.
+		[sender setState:[sender state] == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn];
+		[self updateAccountSharingRows];
+		return;
+	}
+	NSMutableArray *ids = [NSMutableArray arrayWithArray:[self accountShareStoredIDsForKey:key]];
+	[ids removeObject:guid];
+	if ([sender state] == NSControlStateValueOn)
+		[ids addObject:guid];
+	[ids sortUsingSelector:@selector(compare:)];
+	[[NSUserDefaults standardUserDefaults] setObject:ids forKey:key];
+	[self passAccountShareChoiceForAccounts:accounts];
+}
+
+// "Send": the text copied here goes to that account (once it receives from
+// this one).
+-(IBAction)toggleSendToAccount:(id)sender
+{
+	[self toggleShareAccount:sender forKey:FlycutShareSendKey];
+}
+
+// "Receive": the text copied in that account comes here (once it sends to
+// this one).
+-(IBAction)toggleReceiveFromAccount:(id)sender
+{
+	[self toggleShareAccount:sender forKey:FlycutShareReceiveKey];
+}
+
+// The Send and Receive checkboxes show the stored lists and only work while
+// sharing is on; the names and the column headers are greyed while it is off.
+// While the lists cannot be told (the account lookup fails), each checkbox
+// keeps what it shows.
+-(void)updateAccountSharingRows
+{
+	BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:@"shareClippingsAcrossAccounts"];
+	NSArray *accounts = [self accountShareLoginAccounts];
+	NSArray *send = [self accountShareChosenUIDsForKey:FlycutShareSendKey accounts:accounts];
+	NSArray *receive = [self accountShareChosenUIDsForKey:FlycutShareReceiveKey accounts:accounts];
+	for (NSView *view in accountSharingRows) {
+		NSString *identifier = [view identifier];
+		NSArray *chosen = [identifier isEqualToString:@"accountSharingSend"] ? send
+			: ([identifier isEqualToString:@"accountSharingReceive"] ? receive : nil);
+		if ([view isKindOfClass:[NSButton class]]) {
+			NSButton *box = (NSButton *)view;
+			[box setEnabled:on];
+			if (chosen != nil)
+				[box setState:[chosen containsObject:[NSNumber numberWithUnsignedInt:(uid_t)[box tag]]]
+					? NSControlStateValueOn : NSControlStateValueOff];
+		} else if ([view isKindOfClass:[NSTextField class]]) {
+			[(NSTextField *)view setTextColor:on ? [savingSectionLabel textColor] : [NSColor disabledControlTextColor]];
+		}
+	}
+}
+
+-(void)accountSharingDefaultsDidChange:(NSNotification *)notification
+{
+	(void)notification;
+	[self updateAccountSharePickupPause];
+}
+
+// Leaving the console: what the pasteboard holds now may be replaced by a
+// shared copy on return if Flycut keeps it (-mayPutSharedClippingOnPasteboard).
+-(void)accountSessionDidResignActive:(NSNotification *)notification
+{
+	(void)notification;
+	accountSharePasteboardMark = [jcPasteboard changeCount];
+}
+
+-(void)accountSessionDidBecomeActive:(NSNotification *)notification
+{
+	(void)notification;
+	// An account may have been deleted meanwhile and its UID given to a new
+	// one: the choice is looked up again by GeneratedUID before the refresh
+	// (and sharing that waited since launch for the lookup starts).
+	if (accountShareChoicePending || [accountShareService sendAccountUIDs] != nil
+		|| [accountShareService receiveAccountUIDs] != nil)
+		[self passAccountShareChoice];
+	[accountShareService sessionDidBecomeActive];
+}
+
+// The checkbox's binding has stored the new value when this runs.
+-(IBAction)toggleShareClippingsAcrossAccounts:(id)sender
+{
+	(void)sender;
+	if (![[NSUserDefaults standardUserDefaults] boolForKey:@"shareClippingsAcrossAccounts"])
+		[accountShareService stopAndWipeInbox];
+	else if (accountShareChoicePending)
+		[self passAccountShareChoice];
+	else
+		[accountShareService start];
+	[self updateAccountSharingRows];
+	[self updateAccountSharingStatus];
+}
+
+// The note under the account list while the inbox cannot be set up (nil: none).
+-(NSString *)accountSharingStatusText
+{
+	if (![accountShareService running])
+		return nil;
+	switch ([accountShareService inboxErrorCode]) {
+		case 0:
+			return nil;
+		case FlycutAccountShareErrorRootUnavailable:
+			return @"Sharing is unavailable: /Users/Shared cannot be opened.";
+		case FlycutAccountShareErrorUntrustedInbox:
+			return @"Sharing is unavailable: its folder in /Users/Shared is taken.";
+		default:
+			return @"Sharing is unavailable: its folder could not be set up.";
+	}
+}
+
+-(void)updateAccountSharingStatus
+{
+	NSString *text = [self accountSharingStatusText];
+	[accountSharingStatus setStringValue:text ?: @""];
+	if (accountSharingStatus != nil && [accountSharingStatus isHidden] != (text == nil)) {
+		// The note has its line only while it shows: the pane grows by the
+		// line (the note one row gap below the list) and gives it back when
+		// the note goes, so a hidden note leaves no gap above the permissions row.
+		[accountSharingStatus setHidden:text == nil];
+		[self growGeneralPaneBy:text != nil ? accountSharingNoteLine : -accountSharingNoteLine];
+	}
+}
+
+-(void)accountShareServiceDidChangeState:(FlycutAccountShareService *)service
+{
+	(void)service;
+	[self updateAccountSharingStatus];
+}
+
+// Another account shared a copy: it goes into the history the way a copy
+// made here does. It came after every copy made here so far, so it counts
+// as a copy of the clipboard's next generation: the row of a copy whose
+// read is still running here goes in below it.
+-(void)accountShareService:(FlycutAccountShareService *)service didReceiveClipping:(FlycutSharedClipping *)clipping
+{
+	(void)service;
+	[flycutOperator addClipping:[clipping text]
+						 ofType:NSPasteboardTypeString
+				   withRichData:[clipping richData]
+						fromApp:[clipping appName]
+			   withAppBundleURL:nil
+						 target:self
+		  clippingAddedSelector:@selector(clippingWasAdded)
+		fromClipboardGeneration:[jcPasteboard changeCount] + 1];
+}
+
+// Back at the console: the newest copy that came while away goes on the
+// pasteboard, as Flycut's own write, so -pollPB: neither adds it again nor
+// sends it back; only if nothing newer is there (-mayPutSharedClippingOnPasteboard),
+// else it stays in the list only.
+-(void)accountShareService:(FlycutAccountShareService *)service shouldPutOnPasteboard:(FlycutSharedClipping *)clipping
+{
+	(void)service;
+	if (![self mayPutSharedClippingOnPasteboard])
+		return;
+	[self addClipToPasteboard:[clipping text] withRichData:[clipping richData]];
 }
 
 - (void)reopenMenu
@@ -1996,6 +2432,267 @@ static void FlycutCollectRestoreDefaultButtons(NSView *view, NSMutableArray *but
 	                          @[@"skipConcealedTypes", [NSButton class], @[@"!revealPasteboardTypes"]]];
 	for (NSArray *dependency in dependencies)
 		FlycutBindEnabledToSwitches(FlycutBoundControl(pane, dependency[0], dependency[1]), defaults, dependency[2]);
+}
+
+// The frame for a label on a line of the account list (such as "No other
+// accounts on this Mac") whose text starts and ends where the rows'
+// checkboxes do. A label's text sits inside its frame by the text field's
+// inset, a checkbox's box at its own: their alignment rects share the edges,
+// not their frames.
+static NSRect FlycutAccountListLabelFrame(NSTextField *label, NSControl *checkbox, NSRect rowFrame)
+{
+	NSRect edges = [checkbox alignmentRectForFrame:rowFrame];
+	NSRect text = [label alignmentRectForFrame:rowFrame];
+	rowFrame.origin.x += NSMinX(edges) - NSMinX(text);
+	rowFrame.size.width += NSWidth(edges) - NSWidth(text);
+	return rowFrame;
+}
+
+// A label of the account list (a column header, an account's name): the
+// checkboxes' font and the pane's label colour (greyed while sharing is off,
+// -updateAccountSharingRows).
+static NSTextField *FlycutAccountListLabel(NSString *text, NSString *identifier, NSControl *reference)
+{
+	NSTextField *label = [NSTextField labelWithString:text];
+	[label setIdentifier:identifier];
+	[label setFont:[reference font]];
+	return label;
+}
+
+// The frame that centres a view's alignment rect (a checkbox's box, a label's
+// text) in a column, on whole points.
+static NSRect FlycutCentredInColumn(NSView *view, NSRect frame, NSRect column)
+{
+	NSRect edges = [view alignmentRectForFrame:frame];
+	frame.origin.x = round(NSMidX(column) - NSWidth(edges) / 2.0 - (NSMinX(edges) - NSMinX(frame)));
+	return frame;
+}
+
+// A Send or Receive checkbox of an account's line, centred in its column
+// (alignment rect). It has no title (the name and the column header say it);
+// VoiceOver reads what it does (control and cell), the tooltip when it works.
+static NSButton *FlycutAccountListCheckbox(id target, SEL action, NSString *identifier, uid_t uid, NSControl *reference,
+										   NSRect column, NSString *accessibilityLabel, NSString *toolTip)
+{
+	NSButton *box = [NSButton checkboxWithTitle:@"" target:target action:action];
+	[box setIdentifier:identifier];
+	[box setTag:uid];
+	[box setFont:[reference font]];
+	[box setFrame:FlycutCentredInColumn(box, NSMakeRect(0, NSMinY(column), [box intrinsicContentSize].width, NSHeight(column)), column)];
+	[box setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+	[box setAccessibilityLabel:accessibilityLabel];
+	[[box cell] setAccessibilityLabel:accessibilityLabel];
+	[box setToolTip:toolTip];
+	return box;
+}
+
+// "Other accounts on this Mac:", a section like "Saving:" with one checkbox
+// and below it a line with the column headers "Send" and "Receive" and one line
+// per other login account of this Mac: its name, indented like the sub-options
+// under "Passwords:", and a checkbox in each column. Built here so the NIB
+// stays as it is. It goes below the Saving section; the pane grows by the
+// section, so every NIB control keeps its distance from the top and the "Check
+// Accessibility Permissions" row its place at the bottom. Font, colour, left
+// and right edges and the row pitch come from the neighbours.
+-(void)buildGeneralAccountSharingSection
+{
+	NSView *pane = [savingSectionLabel superview];
+	NSBox *box = (NSBox *)[pane superview];
+	NSControl *reference = FlycutBoundControl(pane, @"removeDuplicates", [NSButton class]);
+	if (pane == nil || ![box isKindOfClass:[NSBox class]] || reference == nil || accountSharingCheckbox != nil)
+		return;
+	NSView *permissions = nil;
+	for (NSView *view in [pane subviews])
+		if ([[view identifier] isEqualToString:@"accessibilityPermissionsRow"])
+			permissions = view;
+
+	// Read the frames below from the pane as laid out. The Restore Default
+	// arrows are placed by constraints and sit at the pane's origin until
+	// then; one that shows (its value is not the default) would count as
+	// the lowest control and put the section at the bottom of the pane.
+	[pane layoutSubtreeIfNeeded];
+	// The section ends where General's other controls end once the window is
+	// fitted, not where the pane ends now: the pane is as wide as the NIB until
+	// then. Its views keep that place and width when the pane changes its width.
+	CGFloat sectionRight = FlycutAccountSharingRightEdge(pane, reference);
+
+	// The rows: indented like "Diagnostics: save data type, not content", one
+	// checkbox pitch apart (as "Move pasted item to top" below "Remove duplicates").
+	NSControl *suboption = FlycutBoundControl(pane, @"revealPasteboardTypes", [NSButton class]);
+	NSControl *below = FlycutBoundControl(pane, @"pasteMovesToTop", [NSButton class]);
+	CGFloat labelHeight = NSHeight([savingSectionLabel frame]), checkboxHeight = NSHeight([reference frame]);
+	CGFloat indent = suboption != nil ? NSMinX([suboption frame]) : NSMinX([reference frame]) + 20;
+	CGFloat pitch = below != nil ? NSMinY([reference frame]) - NSMinY([below frame]) : checkboxHeight + 4;
+	NSArray *accounts = [self accountShareLoginAccounts];
+	// The headers and the accounts (or the "no other accounts" line). The note
+	// below them gets its line only while it shows (-updateAccountSharingStatus).
+	NSUInteger lines = [accounts count] > 0 ? [accounts count] + 1 : 1;
+	// Spaced like the XIB's sections: the label 16 pt below the lowest
+	// control above it, the checkbox 8 pt below the label.
+	CGFloat above = 16, between = 8, grow = above + labelHeight + between + checkboxHeight + pitch * lines;
+	CGFloat lowest = CGFLOAT_MAX;
+	for (NSView *view in [pane subviews])
+		if (view != permissions && ![view isHidden])
+			lowest = MIN(lowest, NSMinY([view alignmentRectForFrame:[view frame]]));
+
+	// Placed in the pane as it is now and kept at their distance from the top
+	// while it grows below them.
+	NSRect labelFrame = [savingSectionLabel frame];
+	labelFrame.origin.y = lowest - above - labelHeight;
+	labelFrame.size.width += sectionRight - NSMaxX([savingSectionLabel alignmentRectForFrame:labelFrame]);
+	NSTextField *label = [NSTextField labelWithString:@"Other accounts on this Mac:"];
+	[label setFont:[savingSectionLabel font]];
+	[label setTextColor:[savingSectionLabel textColor]];
+	[label setFrame:labelFrame];
+	[label setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+	[pane addSubview:label];
+	accountSharingLabel = label;
+
+	NSString *title = @"Share copied text with these accounts:";
+	NSRect checkboxFrame = [reference frame];
+	checkboxFrame.size.width += sectionRight - NSMaxX([reference alignmentRectForFrame:checkboxFrame]);
+	checkboxFrame.origin.y = NSMinY(labelFrame) - between - checkboxHeight;
+	// Its title is also what VoiceOver reads (control and cell).
+	NSButton *checkbox = [NSButton checkboxWithTitle:title target:self
+											  action:@selector(toggleShareClippingsAcrossAccounts:)];
+	[checkbox setIdentifier:@"accountSharingCheckbox"];
+	[checkbox setFont:[reference font]];
+	[checkbox setFrame:checkboxFrame];
+	[checkbox setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+	[checkbox setToolTip:@"Text you copy goes to the accounts checked under Send; text copied in the accounts checked under "
+						  "Receive comes here. Each of those accounts must turn this on too: to send to one, check Send here "
+						  "and Receive for this account there; to receive from one, check Receive here and Send for this "
+						  "account there. Passwords Flycut recognizes and copies marked as private or temporary are never shared."];
+	[checkbox bind:NSValueBinding toObject:[NSUserDefaultsController sharedUserDefaultsController]
+	   withKeyPath:@"values.shareClippingsAcrossAccounts" options:nil];
+	[pane addSubview:checkbox];
+	accountSharingCheckbox = checkbox;
+
+	// The list: the column headers, then per account its name and the two
+	// checkboxes. The columns are as wide as the wider header (whole points),
+	// 8 pt apart; "Receive" ends where the fields above end (left of the
+	// Restore Default arrows), Send stands left of it. Each header fills its
+	// column with its text centred, each checkbox is centred in its column.
+	// Each name ends 8 pt before the Send column and is shortened there with
+	// an ellipsis, its full text in the tooltip: a long name never widens the
+	// window.
+	accountSharingRows = [[NSMutableArray alloc] init];
+	NSRect rowFrame = NSMakeRect(indent, NSMinY(checkboxFrame), NSMaxX(checkboxFrame) - indent, checkboxHeight);
+	if ([accounts count] > 0) {
+		rowFrame.origin.y -= pitch;
+		NSRect edges = [reference alignmentRectForFrame:rowFrame];
+		NSTextField *sendHeader = FlycutAccountListLabel(@"Send", @"accountSharingSendHeader", reference);
+		NSTextField *receiveHeader = FlycutAccountListLabel(@"Receive", @"accountSharingReceiveHeader", reference);
+		CGFloat gap = 8, column = 0;
+		// Centred over their checkboxes. Centred, a label's intrinsic width also
+		// holds the 2 pt it keeps free on each side; left-aligned it does not, and
+		// a label made that wide cuts off the end of its text.
+		for (NSTextField *header in @[sendHeader, receiveHeader]) {
+			[header setAlignment:NSTextAlignmentCenter];
+			column = MAX(column, ceil(NSWidth([header alignmentRectForFrame:
+				NSMakeRect(0, 0, [header intrinsicContentSize].width, checkboxHeight)])));
+		}
+		CGFloat fieldsMaxX = FlycutRestoreArrowFieldsMaxX(pane);
+		CGFloat right = fieldsMaxX > 0 ? MIN(fieldsMaxX, NSMaxX(edges)) : NSMaxX(edges);
+		NSRect receiveColumn = NSMakeRect(right - column, NSMinY(edges), column, NSHeight(edges));
+		NSRect sendColumn = NSOffsetRect(receiveColumn, -(column + gap), 0);
+		NSRect nameColumn = NSMakeRect(NSMinX(edges), NSMinY(edges), NSMinX(sendColumn) - gap - NSMinX(edges), NSHeight(edges));
+		for (NSTextField *header in @[sendHeader, receiveHeader]) {
+			[header setFrame:[header frameForAlignmentRect:header == sendHeader ? sendColumn : receiveColumn]];
+			[header setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+			[pane addSubview:header];
+			[accountSharingRows addObject:header];
+		}
+		for (NSDictionary *account in accounts) {
+			uid_t uid = [[account objectForKey:@"uid"] unsignedIntValue];
+			NSString *name = [account objectForKey:@"name"];
+			if ([name length] == 0)
+				name = [NSString stringWithFormat:@"Account %u", uid];
+			rowFrame.origin.y -= pitch;
+			nameColumn = NSOffsetRect(nameColumn, 0, -pitch);
+			sendColumn = NSOffsetRect(sendColumn, 0, -pitch);
+			receiveColumn = NSOffsetRect(receiveColumn, 0, -pitch);
+			NSTextField *nameLabel = FlycutAccountListLabel(name, @"accountSharingAccountName", reference);
+			[nameLabel setTag:uid];
+			[nameLabel setLineBreakMode:NSLineBreakByTruncatingTail];
+			[nameLabel setToolTip:name];
+			[nameLabel setFrame:[nameLabel frameForAlignmentRect:nameColumn]];
+			[nameLabel setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+			[pane addSubview:nameLabel];
+			[accountSharingRows addObject:nameLabel];
+			NSButton *send = FlycutAccountListCheckbox(self, @selector(toggleSendToAccount:), @"accountSharingSend", uid,
+				reference, sendColumn, [NSString stringWithFormat:@"Send to %@", name],
+				[NSString stringWithFormat:@"Send copied text to %@. It gets there once %@ turns sharing on too "
+										   "and checks Receive for this account.", name, name]);
+			NSButton *receive = FlycutAccountListCheckbox(self, @selector(toggleReceiveFromAccount:), @"accountSharingReceive", uid,
+				reference, receiveColumn, [NSString stringWithFormat:@"Receive from %@", name],
+				[NSString stringWithFormat:@"Receive copied text from %@. It comes here once %@ turns sharing on too "
+										   "and checks Send for this account.", name, name]);
+			for (NSButton *box in @[send, receive]) {
+				[pane addSubview:box];
+				[accountSharingRows addObject:box];
+			}
+		}
+	}
+	if ([accounts count] == 0) {
+		rowFrame.origin.y -= pitch;
+		// No list (nil) is not an empty one: the lookup failed. The section is
+		// built again once it works (-rebuildAccountSharingSectionIfUnread).
+		BOOL unread = accounts == nil;
+		NSString *line = unread ? @"The accounts on this Mac cannot be read right now" : @"No other accounts on this Mac";
+		NSTextField *none = [NSTextField labelWithString:line];
+		[none setIdentifier:unread ? @"accountSharingAccountsUnread" : @"accountSharingNoAccounts"];
+		[none setFont:[reference font]];
+		[none setTextColor:[savingSectionLabel textColor]];
+		[none setFrame:FlycutAccountListLabelFrame(none, reference, rowFrame)];
+		[none setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+		[pane addSubview:none];
+	}
+	// Shown only while sharing is on and its folder cannot be set up.
+	rowFrame.origin.y -= pitch;
+	NSTextField *status = [NSTextField labelWithString:@""];
+	[status setIdentifier:@"accountSharingStatus"];
+	[status setFont:[reference font]];
+	[status setTextColor:[NSColor systemRedColor]];
+	[status setFrame:FlycutAccountListLabelFrame(status, reference, rowFrame)];
+	[status setAutoresizingMask:NSViewMaxXMargin | NSViewMinYMargin];
+	[status setHidden:YES];
+	[pane addSubview:status];
+	accountSharingStatus = status;
+	accountSharingNoteLine = pitch;
+	[self updateAccountSharingRows];
+	[self updateAccountSharingStatus];
+
+	accountSharingSectionHeight = grow;
+	[self growGeneralPaneBy:grow];
+	[[pane window] recalculateKeyViewLoop];
+}
+
+// The section lists the accounts as read when it was built. If that lookup
+// failed, it says so instead; once the accounts can be read, the section is
+// built again: its views go, the pane gives back what they took (the note's
+// line too while it shows) and the builder runs as at launch.
+-(void)rebuildAccountSharingSectionIfUnread
+{
+	NSView *pane = [accountSharingCheckbox superview];
+	BOOL unread = NO;
+	for (NSView *view in [pane subviews])
+		if ([[view identifier] isEqualToString:@"accountSharingAccountsUnread"])
+			unread = YES;
+	if (!unread || [self accountShareLoginAccounts] == nil)
+		return;
+	CGFloat height = accountSharingSectionHeight + ([accountSharingStatus isHidden] ? 0 : accountSharingNoteLine);
+	[accountSharingCheckbox unbind:NSValueBinding];
+	for (NSView *view in [[[pane subviews] copy] autorelease])
+		if (view == accountSharingLabel || [[view identifier] hasPrefix:@"accountSharing"])
+			[view removeFromSuperview];
+	[accountSharingRows release];
+	accountSharingRows = nil;
+	accountSharingLabel = nil;
+	accountSharingCheckbox = nil;
+	accountSharingStatus = nil;
+	[self growGeneralPaneBy:-height];
+	[self buildGeneralAccountSharingSection];
 }
 
 // The General pane comes from the NIB and is laid out with constraints. Each
@@ -3072,6 +3769,10 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 		[prefsPanel setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces];
 	[NSApp activateIgnoringOtherApps: YES];
 
+	// The sharing section lists the accounts once they can be read (it was
+	// built while the account lookup failed), before the width is worked out.
+	if (![prefsPanel isVisible])
+		[self rebuildAccountSharingSectionIfUnread];
 	// Folder names and Restore Default arrows as they are now, before the
 	// window shows and before its width is worked out from them.
 	[self updateSaveLocationButtonTitles];
@@ -3849,14 +4550,35 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
                     return;
                 }
 
-                [flycutOperator addClipping:contents
-                                     ofType:type
-                               withRichData:richData
-                                    fromApp:[currRunningApp localizedName]
-                           withAppBundleURL:currRunningApp.bundleURL.path
-                                     target:self
-                     clippingAddedSelector:@selector(clippingWasAdded)
-                   fromClipboardGeneration:pasteboardGeneration];
+                BOOL added = [flycutOperator addClipping:contents
+                                                  ofType:type
+                                            withRichData:richData
+                                                 fromApp:[currRunningApp localizedName]
+                                        withAppBundleURL:currRunningApp.bundleURL.path
+                                                  target:self
+                                  clippingAddedSelector:@selector(clippingWasAdded)
+                                fromClipboardGeneration:pasteboardGeneration];
+                // A copy of the text the history's newest clipping holds is not added
+                // again (-addClipping: answers NO and keeps only its formatting), but
+                // the history holds it all the same.
+                FlycutClipping *newest = [[flycutOperator clippingsInList:FlycutListHistory matching:nil] firstObject];
+                if ( added || [[newest contents] isEqualToString:contents] ) {
+                    // In the history now: a shared copy may replace it on return if it
+                    // is plain text alone (FlycutTypesAreOnlyPlainText).
+                    if ( FlycutTypesAreOnlyPlainText(availableTypes) )
+                        accountShareKeptGeneration = pasteboardGeneration;
+                    // A text copy made here, not paused, not diagnostics: offer it to the other
+                    // accounts. The service skips it while this session is not on the console;
+                    // FlycutOperator decides whether it may leave the account at all.
+                    // Only in the order the copies were made: a formatted copy whose read ended
+                    // after a newer copy was offered went into this history below it, but the
+                    // other accounts would get it above that newer copy, so it stays here.
+                    if ( pasteboardGeneration > accountShareOfferedGeneration ) {
+                        accountShareOfferedGeneration = pasteboardGeneration;
+                        [accountShareService offerText:contents ofType:type availableTypes:availableTypes
+                                              richData:richData appName:[currRunningApp localizedName]];
+                    }
+                }
             };
             if ( !catchingUpText ) {
                 dispatch_async(dispatch_get_main_queue(), ^{ commitText(richDataRead, generationAfterRead); });
@@ -4672,6 +5394,10 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
             [self clearPasteTransactionIfCurrent:transaction];
         }
     }
+    else if ( FlycutTypesAreOnlyPlainText(pbTypes) )
+        // A clipping from Flycut's lists, without formatting: a shared copy may
+        // replace it on return (a cancelled paste's restored clipboard is not marked).
+        accountShareKeptGeneration = declaredCount;
     [transaction release];
 }
 
@@ -5038,6 +5764,8 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 - (void)applicationWillTerminate:(NSNotification *)notification {
 	// Closing the list ends its session: image files of rows deleted there go now.
 	[listController close];
+	// What other accounts share from now on waits in the inbox for the next launch.
+	[accountShareService stop];
 	[flycutOperator applicationWillTerminate];
 	//Unregister our hot keys (not required)
 	[[SGHotKeyCenter sharedCenter] unregisterHotKey: mainHotKey];

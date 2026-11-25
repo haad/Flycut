@@ -397,6 +397,9 @@ static void FixtureBeep(void) { fixtureBeeps++; }
 #if __has_include("ClipboardGenerationPolicy.h")
 #import "ClipboardGenerationPolicy.h"
 #endif
+#import "FlycutAccountShareService.h"
+// -pollPB: and -addClipToPasteboard: ask it; sharing is not under test here.
+static __attribute__((unused)) BOOL FlycutTypesAreOnlyPlainText(NSArray *types) { (void)types; return NO; }
 #if __has_include("AppControllerTypes.inc")
 #include "AppControllerTypes.inc"
 #endif
@@ -418,6 +421,9 @@ static void FixtureBeep(void) { fixtureBeeps++; }
     BOOL isSearchWindowDisplayed;
     BOOL isBezelDisplayed;
     id listController;   // -clippingWasAdded tells the menu-bar list; this harness has none
+    FlycutAccountShareService *accountShareService;   // -pollPB: offers text copies to other accounts; none here
+    NSInteger accountShareOfferedGeneration;          // the copy offered last
+    NSInteger accountShareKeptGeneration;   // -pollPB: and -addClipToPasteboard: note what sharing may replace
     NSUInteger clipboardCaptureEpoch;
     dispatch_queue_t clipboardReadQueue;
     FCClipboardCatchUp *clipboardCatchUp;   // nil: no catch-up poll here
