@@ -26,6 +26,9 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import "FlycutPasteKey.h"
+#import "FlycutHotkeyDefaults.h"
+#import "FlycutPlainPaste.h"
+#import "FlycutMenuShortcuts.h"
 #import "FlycutListPanel.h"
 #import <Carbon/Carbon.h>
 
@@ -346,6 +349,12 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 	NSArray *_previousPasteboardItems;
 	BOOL _clipboardCommitted;
 	BOOL _copiesOnly;
+	BOOL _pastesPlainText;
+	BOOL _previousGenerationWasSeen;
+	NSInteger _previousGeneration;
+	BOOL _commandVSent;
+	NSTimeInterval _modifierReleaseDeadline;
+	id _plainTextProvider;
 }
 @property(nonatomic, readonly, retain) NSRunningApplication *targetApplication;
 @property(nonatomic, readonly) pid_t targetProcessIdentifier;
@@ -364,6 +373,19 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 // Set while the bezel's copy key writes the clipboard: a failed write is a failed copy then,
 // not a cancelled paste.
 @property(nonatomic, assign) BOOL copiesOnly;
+// "Paste as plain text" of the current clipboard (-hitPlainPasteHotKey:): the plain text
+// is only borrowed, so the clipboard always goes back to what it held.
+@property(nonatomic, assign) BOOL pastesPlainText;
+// The clipboard generation the plain text replaced, and whether what goes back in its
+// place is never captured: Flycut wrote it itself, or tracking was paused.
+@property(nonatomic, assign) NSInteger previousGeneration;
+@property(nonatomic, assign) BOOL previousGenerationWasSeen;
+// Command-V has gone to the target: from now on a read of the plain text is the paste.
+@property(nonatomic, assign) BOOL commandVSent;
+// Until when (system uptime) Command-V waits for the hotkey's modifier keys to go up.
+@property(nonatomic, assign) NSTimeInterval modifierReleaseDeadline;
+// Offers the plain text lazily, so Flycut learns when the target app reads it.
+@property(nonatomic, retain) id plainTextProvider;
 - (id)initWithApplication:(NSRunningApplication *)application
 		processIdentifier:(pid_t)processIdentifier
 			 generation:(NSUInteger)generation;
@@ -383,6 +405,12 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 @synthesize previousPasteboardItems = _previousPasteboardItems;
 @synthesize clipboardCommitted = _clipboardCommitted;
 @synthesize copiesOnly = _copiesOnly;
+@synthesize pastesPlainText = _pastesPlainText;
+@synthesize previousGeneration = _previousGeneration;
+@synthesize previousGenerationWasSeen = _previousGenerationWasSeen;
+@synthesize commandVSent = _commandVSent;
+@synthesize modifierReleaseDeadline = _modifierReleaseDeadline;
+@synthesize plainTextProvider = _plainTextProvider;
 
 - (id)initWithApplication:(NSRunningApplication *)application
 		processIdentifier:(pid_t)processIdentifier
@@ -406,11 +434,59 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 
 - (void)dealloc
 {
+	[_plainTextProvider release];
 	[_previousPasteboardItems release];
 	[_selectedPayloadData release];
 	[_selectedPayloadType release];
 	[_selectedPayload release];
 	[_targetApplication release];
+	[super dealloc];
+}
+@end
+
+@interface AppController ()
+- (void)plainTextWasReadForTransaction:(FCPasteTransaction *)transaction;
+@end
+
+// The plain text of "Paste as plain text", handed out only when an app reads it: that
+// read is the paste, and the clipboard can go back right after it.
+@interface FCPlainTextProvider : NSObject <NSPasteboardItemDataProvider> {
+@private
+	__weak AppController *_controller;
+	__weak FCPasteTransaction *_transaction;
+	NSString *_text;
+}
+- (id)initWithText:(NSString *)text controller:(AppController *)controller transaction:(FCPasteTransaction *)transaction;
+@end
+
+@implementation FCPlainTextProvider
+- (id)initWithText:(NSString *)text controller:(AppController *)controller transaction:(FCPasteTransaction *)transaction
+{
+	self = [super init];
+	if ( self ) {
+		_text = [text copy];
+		_controller = controller;
+		_transaction = transaction;
+	}
+	return self;
+}
+
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type
+{
+	(void)pasteboard;
+	[item setString:_text forType:type];
+	// The paste transaction lives on the main thread.
+	AppController *controller = _controller;
+	FCPasteTransaction *transaction = _transaction;
+	if ( controller != nil && transaction != nil )
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[controller plainTextWasReadForTransaction:transaction];
+		});
+}
+
+- (void)dealloc
+{
+	[_text release];
 	[super dealloc];
 }
 @end
@@ -433,6 +509,17 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 - (void)hideAppForPasteTransaction:(FCPasteTransaction *)transaction;
 - (void)completePasteInRememberedApplication:(FCPasteTransaction *)transaction;
 - (void)postPasteAndClearRememberedApplication:(FCPasteTransaction *)transaction;
+- (BOOL)placePlainTextForTransaction:(FCPasteTransaction *)transaction;
+- (void)pastePlainTextWhenModifiersAreReleased:(FCPasteTransaction *)transaction;
+- (void)restoreClipboardAfterPlainTextPaste:(FCPasteTransaction *)transaction;
+- (void)finishPlainTextPaste:(FCPasteTransaction *)transaction;
+- (NSEventModifierFlags)liveModifierFlags;
+- (BOOL)plainPasteHotkeyYieldsToFrontmostApplication:(KeyCombo)plain;
+- (void)watchFrontmostApplicationMenus;
+- (void)frontmostApplicationDidChange:(NSRunningApplication *)application;
+- (void)readFrontmostApplicationMenus;
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid;
+- (void)menuShortcutScan:(NSDictionary *)scan finishedForKey:(NSString *)key bundle:(NSString *)bundle;
 - (void)cancelPendingPasteCompletion;
 - (NSArray *)snapshotPasteboardItems;
 - (void)restorePasteboardForCancelledTransaction:(FCPasteTransaction *)transaction;
@@ -465,6 +552,7 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 -(NSBox *)preferencePanelMenuIconColorRowWithFrameMaxY:(int)frameMaxY;
 -(void)buildGeneralPermissionsPreferenceRow;
 -(void)buildGeneralPasswordOptionStates;
+-(void)buildPlainPasteHotkeyRow;
 -(NSString *)bezelCounterString;
 @end
 
@@ -476,10 +564,14 @@ static const NSUInteger kPasteTargetActivationCheckLimit = 6;
 - (id)init
 {
 	[[NSUserDefaults standardUserDefaults] registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
-		[NSDictionary dictionaryWithObjects:[NSArray arrayWithObjects:[NSNumber numberWithInt:9],[NSNumber numberWithLong:1179648],nil] forKeys:[NSArray arrayWithObjects:@"keyCode",@"modifierFlags",nil]],
-		@"ShortcutRecorder mainHotkey",
+		// The bezel and "Paste as plain text"; earlier users keep their bezel hotkey
+		// (FlycutCarryOverHotkeyDefaults in -awakeFromNib).
+		FlycutBezelHotkeyDefault(),
+		FlycutMainHotkeyKey,
+		FlycutPlainPasteHotkeyDefault(),
+		FlycutPlainPasteHotkeyKey,
 		// Search window: Control-Shift-S (keyCode 1 is the S key; Cocoa flags Control|Shift =
-		// 393216, stored like the main hotkey's Shift|Command = 1179648).  The old default,
+		// 393216, stored like the other hotkeys' Cocoa flags).  The old default,
 		// Shift-Command-S, is Save As... or Duplicate in most document apps, and the other
 		// Command combinations with S are mostly taken as well (Save, Save All, sidebar);
 		// Control-Shift-S is in none of the shortcut lists checked.  A value the user has
@@ -672,6 +764,8 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 - (void)awakeFromNib
 {
 	[self checkAndPerformSandboxDataMigration];
+	// Before anything of this launch stores a value or loads the recorders.
+	FlycutCarryOverHotkeyDefaults([NSUserDefaults standardUserDefaults], [[NSBundle mainBundle] bundleIdentifier]);
 
 	// Log startup diagnostics for accessibility troubleshooting
 	NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
@@ -687,6 +781,7 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 	[self buildAppearancesPreferencePanel];
 
 	[self buildMainHotkeyRestoreDefaultButton];
+	[self buildPlainPasteHotkeyRow];
 	[self buildGeneralNumberFields];
 	[self buildGeneralRestoreDefaultButtons];
 	[self buildGeneralPermissionsPreferenceRow];
@@ -721,6 +816,9 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
 	// Observe the current pasteboard without replacing its contents.
     jcPasteboard = [NSPasteboard generalPasteboard];
     pbCount = [[NSNumber numberWithInt:[jcPasteboard changeCount]] retain];
+    // Decided on: what the clipboard holds at launch is no new copy, also when "Paste as
+    // plain text" puts it back.
+    pbDecidedGeneration = [pbCount integerValue];
 
 	// Build the statusbar menu
     statusItem = [[[NSStatusBar systemStatusBar]
@@ -1019,6 +1117,8 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
     if (wasPaused && !paused) {
         [pbCount release];
         pbCount = [[NSNumber numberWithInt:[jcPasteboard changeCount]] retain];
+        // Decided on, also when "Paste as plain text" puts it back.
+        pbDecidedGeneration = [pbCount integerValue];
     }
 
     [self updateMenuBarIcon];
@@ -1642,6 +1742,7 @@ static NSString *FlycutRestoreDefaultsKey(NSString *identifier)
 {
 	if ([identifier isEqualToString:@"restoreDefaultMainHotkey"]) return @"ShortcutRecorder mainHotkey";
 	if ([identifier isEqualToString:@"restoreDefaultSearchHotkey"]) return @"ShortcutRecorder searchHotkey";
+	if ([identifier isEqualToString:@"restoreDefaultPlainPasteHotkey"]) return FlycutPlainPasteHotkeyKey;
 	if (![identifier hasPrefix:@"restoreDefault"] || [identifier length] <= [@"restoreDefault" length])
 		return nil;
 	NSString *rest = [identifier substringFromIndex:[@"restoreDefault" length]];
@@ -1930,6 +2031,43 @@ static void FlycutCollectRestoreDefaultButtons(NSView *view, NSMutableArray *but
 			                                                    withString:[clear stringByAppendingString:@" To go back to the default, click the arrow that appears next to a changed hotkey."]]];
 	}
 	[pane addSubview:button];
+	[self layOutHotkeysPaneForWidth:NSWidth([FlycutPaneRoot(pane) bounds])];
+}
+
+// "Paste as Plain Text" gets a row under the bezel's hotkey, built in code like the search
+// hotkey's row: the NIB gives this pane one recorder. The pane's layout
+// (-layOutHotkeysPaneForWidth:) then treats it like the bezel's row: its label in front, its
+// recorder on the recorders' column up to its Restore Default arrow; the help text, which
+// applies to both, goes under the two rows, and the pane grows to fit it.
+-(void)buildPlainPasteHotkeyRow
+{
+	NSView *pane = [mainRecorder superview];
+	if (pane == nil || plainPasteRecorder != nil)
+		return;
+	// Below the bezel's row, the label in front of the recorder: where the
+	// layout looks for a row's label and arrow.
+	NSRect mainFrame = [mainRecorder frame];
+	NSTextField *label = [NSTextField labelWithString:@"Paste as Plain Text:"];
+	FlycutStyleAsLabel(label);
+	NSSize labelSize = [label fittingSize];
+	NSRect plainFrame = NSOffsetRect(mainFrame, 0, -(NSHeight(mainFrame) + FlycutRowGap));
+	plainFrame.origin.x = MAX(NSMinX(mainFrame), ceil(labelSize.width) + FlycutLabelGap);
+	plainPasteRecorder = [[SRRecorderControl alloc] initWithFrame:plainFrame];
+	[plainPasteRecorder setDelegate:self];
+	[plainPasteRecorder setAccessibilityElement:YES];
+	[plainPasteRecorder setAccessibilityLabel:@"Paste as plain text hotkey"];
+	[plainPasteRecorder setAccessibilityHelp:FlycutHotkeyRecorderHelp];
+	[pane addSubview:plainPasteRecorder];
+
+	[label setFrame:NSMakeRect(0, NSMidY(plainFrame) - ceil(labelSize.height) / 2.0, ceil(labelSize.width), ceil(labelSize.height))];
+	[pane addSubview:label];
+
+	NSButton *arrow = [self restoreDefaultButtonWithIdentifier:@"restoreDefaultPlainPasteHotkey"
+	                                       accessibilityLabel:@"Restore default paste as plain text hotkey"];
+	[arrow setFrame:NSMakeRect(NSMaxX(plainFrame) + FlycutRestoreArrowGap, NSMidY(plainFrame) - FlycutRestoreArrowSide / 2.0,
+	                           FlycutRestoreArrowSide, FlycutRestoreArrowSide)];
+	[pane addSubview:arrow];
+
 	[self layOutHotkeysPaneForWidth:NSWidth([FlycutPaneRoot(pane) bounds])];
 }
 
@@ -2276,6 +2414,8 @@ static void FlycutRemoveStepper(NSView *pane, NSStepper *stepper, NSTextField *f
 		                                             name:NSWindowWillCloseNotification object:window];
 }
 
+static KeyCombo FlycutKeyComboForDefaultsKey(NSString *key);
+
 // We no longer get autosave from ShortcutRecorder, so let's set the recorders by hand.
 -(void)loadHotkeyRecorderCombos
 {
@@ -2286,6 +2426,9 @@ static void FlycutRemoveStepper(NSView *pane, NSStepper *stepper, NSTextField *f
 	NSDictionary *search = [defaults dictionaryForKey:@"ShortcutRecorder searchHotkey"];
 	if ( search && searchRecorder )
 		[searchRecorder setKeyCombo:SRMakeKeyCombo([[search objectForKey:@"keyCode"] intValue], [[search objectForKey:@"modifierFlags"] intValue])];
+	KeyCombo plain = FlycutKeyComboForDefaultsKey(FlycutPlainPasteHotkeyKey);
+	if ( plainPasteRecorder )
+		[plainPasteRecorder setKeyCombo:plain];
 	[self updateRestoreDefaultButtons];
 }
 
@@ -2293,6 +2436,7 @@ static void FlycutRemoveStepper(NSView *pane, NSStepper *stepper, NSTextField *f
 {
 	if ([identifier isEqualToString:@"restoreDefaultMainHotkey"]) return mainRecorder;
 	if ([identifier isEqualToString:@"restoreDefaultSearchHotkey"]) return searchRecorder;
+	if ([identifier isEqualToString:@"restoreDefaultPlainPasteHotkey"]) return plainPasteRecorder;
 	return nil;
 }
 
@@ -2300,6 +2444,16 @@ static void FlycutRemoveStepper(NSView *pane, NSStepper *stepper, NSTextField *f
 static KeyCombo FlycutRegisteredKeyCombo(NSString *key)
 {
 	NSDictionary *value = FlycutRegisteredDefault(key);
+	if (![value isKindOfClass:[NSDictionary class]] || [value objectForKey:@"keyCode"] == nil)
+		return SRMakeKeyCombo(ShortcutRecorderEmptyCode, ShortcutRecorderEmptyFlags);
+	return SRMakeKeyCombo([[value objectForKey:@"keyCode"] integerValue], [[value objectForKey:@"modifierFlags"] unsignedIntegerValue]);
+}
+
+// The stored combination of a hotkey, else its registered one; neither means no hotkey.
+// Read with -objectForKey:, as every defaults store answers it.
+static KeyCombo FlycutKeyComboForDefaultsKey(NSString *key)
+{
+	id value = [[NSUserDefaults standardUserDefaults] objectForKey:key];
 	if (![value isKindOfClass:[NSDictionary class]] || [value objectForKey:@"keyCode"] == nil)
 		return SRMakeKeyCombo(ShortcutRecorderEmptyCode, ShortcutRecorderEmptyFlags);
 	return SRMakeKeyCombo([[value objectForKey:@"keyCode"] integerValue], [[value objectForKey:@"modifierFlags"] unsignedIntegerValue]);
@@ -2386,6 +2540,18 @@ static BOOL FlycutKeyComboIsRegistered(KeyCombo current, NSString *key)
 	return fabs([current doubleValue] - factory) < 0.0005 * MAX(1.0, fabs(factory));
 }
 
+// Whether another Flycut hotkey uses the factory combination of this arrow's hotkey now
+// (-shortcutRecorder:isKeyCode:andFlagsTaken:reason:, which names that hotkey).
+-(BOOL)restoreDefaultIsTakenForIdentifier:(NSString *)identifier reason:(NSString **)reason
+{
+	NSString *key = FlycutRestoreDefaultsKey(identifier);
+	SRRecorderControl *recorder = [self restoreDefaultRecorderForIdentifier:identifier];
+	if (key == nil || recorder == nil || ![key hasPrefix:@"ShortcutRecorder "])
+		return NO;
+	KeyCombo factory = FlycutRegisteredKeyCombo(key);
+	return [self shortcutRecorder:recorder isKeyCode:factory.code andFlagsTaken:factory.flags reason:reason];
+}
+
 -(void)updateRestoreDefaultButtons
 {
 	NSMutableArray *buttons = [NSMutableArray array];
@@ -2394,10 +2560,14 @@ static BOOL FlycutKeyComboIsRegistered(KeyCombo current, NSString *key)
 	FlycutCollectRestoreDefaultButtons([savingSectionLabel superview], buttons);
 	for (NSButton *button in buttons) {
 		BOOL atDefault = [self restoreDefaultValueIsDefaultForIdentifier:[button identifier]];
+		// A default that another Flycut hotkey uses now cannot be restored (-restoreDefault:):
+		// the arrow stays in view, dimmed, and its tooltip says why.
+		BOOL taken = !atDefault && [self restoreDefaultIsTakenForIdentifier:[button identifier] reason:NULL];
 		[button setHidden:atDefault];
 		// Next to a greyed-out field the arrow is greyed out too: it would reset a list that does
 		// nothing.
-		[button setEnabled:!atDefault && FlycutRestoreDefaultSwitchesOn(FlycutRestoreDefaultsKey([button identifier]))];
+		[button setEnabled:!atDefault && !taken && FlycutRestoreDefaultSwitchesOn(FlycutRestoreDefaultsKey([button identifier]))];
+		[button setToolTip:taken ? @"The default is used by another Flycut hotkey" : @"Restore Default"];
 	}
 }
 
@@ -2425,7 +2595,16 @@ static BOOL FlycutKeyComboIsRegistered(KeyCombo current, NSString *key)
 		// value is dropped (-setHotKeyPreferenceForRecorder:).
 		if (recorder != nil && [[recorder window] firstResponder] == recorder)
 			[[recorder window] makeFirstResponder:nil];
-		[recorder setKeyCombo:FlycutRegisteredKeyCombo(key)];
+		// One combination, one Flycut hotkey, as for a recorded one: a default that another
+		// Flycut hotkey uses now is refused. Its arrow is dimmed then; this is the safety net.
+		KeyCombo factory = FlycutRegisteredKeyCombo(key);
+		NSString *reason = nil;
+		if ([self restoreDefaultIsTakenForIdentifier:identifier reason:&reason]) {
+			NSLog(@"Restore Default refused: %@", reason);
+			NSBeep();
+			return;
+		}
+		[recorder setKeyCombo:factory];
 	} else if ([FlycutFolderRestoreKeys() containsObject:key]) {
 		// No stored folder means the Desktop again.
 		[defaults removeObjectForKey:key];
@@ -3198,7 +3377,9 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 {
 	if ( ![self pasteTransactionIsCurrent:transaction] )
 		return;
-	[transaction setClipboardCommitted:YES];
+	// A plain-text paste only borrows the clipboard: it always goes back.
+	if ( ![transaction pastesPlainText] )
+		[transaction setClipboardCommitted:YES];
 	[self clearRememberedPasteTarget];
 }
 
@@ -3278,9 +3459,16 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 	BOOL targetIsFrontmost = targetIsValid && frontmostApplication != nil &&
 		targetProcessIdentifier == [frontmostApplication processIdentifier];
 	if ( targetIsFrontmost ) {
+		[transaction setCommandVSent:[transaction pastesPlainText]];
 		// Use the same immutable local PID for validation and posting.
-		if ( ![self postCommandVToProcessIdentifier:targetProcessIdentifier] ) {
-			NSLog(@"Paste could not be posted; the selection stays on the clipboard");
+		BOOL posted = [self postCommandVToProcessIdentifier:targetProcessIdentifier];
+		if ( posted && [transaction pastesPlainText] ) {
+			[self restoreClipboardAfterPlainTextPaste:transaction];
+			return;
+		}
+		if ( !posted ) {
+			NSLog(@"Paste could not be posted; %@", [transaction pastesPlainText] ? @"the clipboard goes back" :
+			      @"the selection stays on the clipboard");
 			NSBeep();
 		}
 		[self finishPasteTransactionKeepingSelection:transaction];
@@ -3341,14 +3529,25 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 	[jcPasteboard clearContents];
 	if ([items count] > 0 && ![jcPasteboard writeObjects:items])
 		NSLog(@"Could not restore the cancelled paste's clipboard snapshot");
-	[self setPBBlockCount:@([jcPasteboard changeCount])];
+	// What Flycut puts back is no new copy. Only a copy made right before "Paste as plain
+	// text", on which Flycut had not decided yet, is captured now, once: a poll that was still
+	// reading it when the plain text took its place dropped its capture.
+	if (![transaction pastesPlainText] || [transaction previousGenerationWasSeen] ||
+		pbDecidedGeneration == [transaction previousGeneration])
+		[self setPBBlockCount:@([jcPasteboard changeCount])];
 }
 
 - (BOOL)pasteboardIsOwnedByTransaction:(FCPasteTransaction *)transaction
 {
-	if (transaction == nil || ![transaction hasSelectedPayload] ||
-		[transaction ownedChangeCount] < 0 ||
+	if (transaction == nil || [transaction ownedChangeCount] < 0 ||
 		[jcPasteboard changeCount] != [transaction ownedChangeCount])
+		return NO;
+	// A plain-text paste offers its text lazily, and reading it here would count as the
+	// paste. Every write starts a new generation, so an unchanged one is still Flycut's
+	// (or, for a clipboard left as it was, still the one the hotkey found).
+	if ([transaction pastesPlainText])
+		return YES;
+	if (![transaction hasSelectedPayload])
 		return NO;
 	BOOL contentsMatch;
 	if ([transaction selectedPayload] != nil) {
@@ -3373,6 +3572,12 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 								   object:transaction];
 		[NSObject cancelPreviousPerformRequestsWithTarget:self
 								 selector:@selector(postPasteAndClearRememberedApplication:)
+								   object:transaction];
+		[NSObject cancelPreviousPerformRequestsWithTarget:self
+								 selector:@selector(pastePlainTextWhenModifiersAreReleased:)
+								   object:transaction];
+		[NSObject cancelPreviousPerformRequestsWithTarget:self
+								 selector:@selector(finishPlainTextPaste:)
 								   object:transaction];
 	}
 	[self clearRememberedPasteTarget];
@@ -3738,6 +3943,11 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 
     [pbCount release];
     pbCount = [[NSNumber numberWithInteger:pasteboardGeneration] retain];
+    // Flycut's own writes are never captured (FCShouldCommitClipboardRead), so they are not
+    // read either: "Paste as plain text" offers its text lazily, and only the target
+    // app's read may fetch it.
+    if ( pasteboardGeneration == [pbBlockCount integerValue] )
+        return;
 
     NSString *type = [jcPasteboard availableTypeFromArray:[NSArray arrayWithObject:NSPasteboardTypeString]];
     NSString *imageType = [jcPasteboard availableTypeFromArray:@[@"com.compuserve.gif", NSPasteboardTypeTIFF, NSPasteboardTypePNG]];
@@ -3756,13 +3966,16 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
     if ( [[NSUserDefaults standardUserDefaults] boolForKey:@"revealPasteboardTypes"] ) {
         if ( [availableTypes count] > 0 &&
              FCShouldCommitClipboardRead(pasteboardGeneration, pasteboardGeneration, blockedGeneration,
-                                         captureEpoch, clipboardCaptureEpoch, [flycutOperator storeDisabled]) )
+                                         captureEpoch, clipboardCaptureEpoch, [flycutOperator storeDisabled]) ) {
+            // Flycut has decided on this copy, as when it captures or skips one.
+            pbDecidedGeneration = pasteboardGeneration;
             [flycutOperator addClipping:[availableTypes componentsJoinedByString:@", "]
                                  ofType:NSPasteboardTypeString
                                 fromApp:@"Flycut"
                        withAppBundleURL:nil
                                  target:self
                  clippingAddedSelector:@selector(clippingWasAdded)];
+        }
         return;
     }
     if ( type == nil && imageType == nil )
@@ -3838,6 +4051,11 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
                     DLog(@"Contents: Blocked, paused, or changed during read");
                     return;
                 }
+                // Flycut has decided on this copy: captured, or skipped by a filter. A
+                // formatted copy's late commit (-captureClipboardChangeNow) can come after a
+                // newer copy was decided on; that one stays the newest decided.
+                if ( pasteboardGeneration > pbDecidedGeneration )
+                    pbDecidedGeneration = pasteboardGeneration;
 
                 if (revealPasteboardTypes) {
                     // Diagnostics went on during the read: never the content.
@@ -4187,6 +4405,8 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 	//Create our hot keys
 	[self toggleMainHotKey:[NSNull null]];
 	[self toggleSearchHotKey:[NSNull null]];
+	[self updatePlainPasteHotKeyRegistration];
+	[self watchFrontmostApplicationMenus];
 }
 
 - (void) updateBezel
@@ -4316,6 +4536,405 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 	} else {
 		[self stackDown];
 	}
+}
+
+#pragma mark - Paste as plain text
+
+// Command-V goes out once the hotkey's keys are up; an app that reads the live modifier
+// state would otherwise see Shift or Option with it. Checked this often, for this long.
+static const NSTimeInterval kPlainPasteModifierCheckInterval = 0.02;
+static const NSTimeInterval kPlainPasteModifierWaitLimit = 3.0;
+// The clipboard goes back this long after the target app read the plain text, or this
+// long after Command-V when no read comes (the app had nothing to paste into, or another
+// tool read the text first, so the app's read went unseen).
+static const NSTimeInterval kPlainPasteReadGrace = 0.25;
+static const NSTimeInterval kPlainPasteReadTimeout = 3.0;
+
+// "Paste as plain text": pastes the current clipboard without its formatting into the app
+// in front. Its plain text takes the clipboard's place for the paste, offered lazily and
+// marked transient, and the clipboard goes back afterwards; plain text alone is pasted as
+// it is. Flycut's bezel, search window and list own a selection of their own while open.
+- (void)hitPlainPasteHotKey:(SGHotKey *)hotKey
+{
+	(void)hotKey;
+	if ( isBezelDisplayed || isSearchWindowDisplayed || [listController isOpen] ) {
+		NSLog(@"Paste as plain text: Flycut's bezel, search window or list is open");
+		NSBeep();
+		return;
+	}
+	// A new paste supersedes the delayed steps of an older one, and an earlier plain-text
+	// paste gives the clipboard back before it is looked at.
+	[self cancelPendingPasteCompletion];
+	// A copy made just before is in the history first, as for the bezel and the list; what
+	// goes back after the paste is then a copy a poll decided on.
+	[self captureClipboardChangeNow];
+	NSMutableArray *itemTypes = [NSMutableArray array];
+	for ( NSPasteboardItem *item in [jcPasteboard pasteboardItems] )
+		[itemTypes addObject:[item types] ?: @[]];
+	FlycutPlainPasteKind kind = FlycutPlainPasteKindForItems(itemTypes);
+	if ( kind == FlycutPlainPasteNothing ) {
+		NSLog(@"Paste as plain text: the clipboard holds no text");
+		NSBeep();
+		return;
+	}
+	[self rememberFrontmostApplicationForPaste];
+	FCPasteTransaction *transaction = [currentPasteTransaction retain];
+	BOOL ready = transaction != nil && [transaction targetProcessIdentifier] > 0;
+	if ( ready ) {
+		[transaction setPastesPlainText:YES];
+		if ( kind == FlycutPlainPasteAsIs )
+			[transaction setOwnedChangeCount:[jcPasteboard changeCount]];
+		else
+			ready = [self placePlainTextForTransaction:transaction];
+	}
+	if ( ready ) {
+		[transaction setModifierReleaseDeadline:[[NSProcessInfo processInfo] systemUptime] + kPlainPasteModifierWaitLimit];
+		[self pastePlainTextWhenModifiersAreReleased:transaction];
+	} else {
+		// No app to paste into (Flycut itself is in front), or the clipboard changed or
+		// could not be read while it was replaced.
+		NSLog(@"Paste as plain text: nothing pasted");
+		[self clearPasteTransactionIfCurrent:transaction];
+		NSBeep();
+	}
+	[transaction release];
+}
+
+// Puts the clipboard's plain text alone on the pasteboard, after a snapshot of every item
+// for the restore (#7's snapshot, which refuses a representation it cannot read back). A
+// clipboard that cannot be saved that way (a type declared without data, such as a password
+// manager's emptied marker) still gives its plain text: it is pasted and stays.
+- (BOOL)placePlainTextForTransaction:(FCPasteTransaction *)transaction
+{
+	NSInteger originalCount = [jcPasteboard changeCount];
+	BOOL concealed = [[jcPasteboard types] containsObject:FlycutConcealedPasteboardType];
+	NSArray *snapshot = [self snapshotPasteboardItems];
+	// The text the pasteboard's string read gives: its first item with text.
+	NSString *text = nil;
+	for ( id item in snapshot ?: [jcPasteboard pasteboardItems] ) {
+		NSData *data = snapshot != nil ? [item objectForKey:NSPasteboardTypeString] : [item dataForType:NSPasteboardTypeString];
+		if ( data != nil ) {
+			text = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
+			break;
+		}
+	}
+	if ( [jcPasteboard changeCount] != originalCount || ![self pasteTransactionIsCurrent:transaction] )
+		return NO;
+	if ( text == nil )
+		return NO;
+	if ( snapshot == nil ) {
+		// Nothing can go back, so the plain text is written at once and stays, marked as the
+		// borrowed item would be; no provider waits for the target's read.
+		NSLog(@"Paste as plain text: the clipboard could not be saved, so the plain text stays on the clipboard");
+		[transaction setSelectedPayload:text];
+		NSPasteboardItem *plain = [[[NSPasteboardItem alloc] init] autorelease];
+		[plain setString:text forType:NSPasteboardTypeString];
+		[plain setData:[NSData data] forType:FlycutTransientPasteboardType];
+		if ( concealed )
+			[plain setData:[NSData data] forType:FlycutConcealedPasteboardType];
+		NSInteger declaredCount = [jcPasteboard clearContents];
+		[transaction setOwnedChangeCount:declaredCount];
+		// Flycut's own write: never captured, never read by -pollPB:.
+		[self setPBBlockCount:@(declaredCount)];
+		return [jcPasteboard writeObjects:@[plain]] && [jcPasteboard changeCount] == declaredCount;
+	}
+	[transaction setPreviousPasteboardItems:snapshot];
+	// Flycut's own write (a paste from the history), or a copy while tracking is paused:
+	// what goes back is never captured. Whether a poll decided on the copy is asked only
+	// when it goes back (-restorePasteboardForCancelledTransaction:), as that decision may
+	// still be on its way to the main thread now.
+	[transaction setPreviousGeneration:originalCount];
+	[transaction setPreviousGenerationWasSeen:[pbBlockCount integerValue] == originalCount || [flycutOperator storeDisabled]];
+	[transaction setSelectedPayload:text];
+	FCPlainTextProvider *provider = [[[FCPlainTextProvider alloc] initWithText:text controller:self transaction:transaction] autorelease];
+	[transaction setPlainTextProvider:provider];
+	NSPasteboardItem *item = [[[NSPasteboardItem alloc] init] autorelease];
+	// Other clipboard tools skip the borrowed item; a private copy stays marked private.
+	[item setData:[NSData data] forType:FlycutTransientPasteboardType];
+	if ( concealed )
+		[item setData:[NSData data] forType:FlycutConcealedPasteboardType];
+	if ( ![item setDataProvider:provider forTypes:@[NSPasteboardTypeString]] )
+		return NO;
+	NSInteger declaredCount = [jcPasteboard clearContents];
+	[transaction setOwnedChangeCount:declaredCount];
+	// Flycut's own write: never captured, never read by -pollPB:.
+	[self setPBBlockCount:@(declaredCount)];
+	// A failed write leaves the transaction owning the generation, so the caller's
+	// clean-up puts the snapshot back.
+	return [jcPasteboard writeObjects:@[item]] && [jcPasteboard changeCount] == declaredCount;
+}
+
+// The live state of the modifier keys, as -handleStatusItemEvent: reads it (Cocoa's
+// modifier flags use the same bits as CGEventFlags).
+- (NSEventModifierFlags)liveModifierFlags
+{
+	return (NSEventModifierFlags)CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+}
+
+- (void)pastePlainTextWhenModifiersAreReleased:(FCPasteTransaction *)transaction
+{
+	if ( ![self pasteTransactionIsCurrent:transaction] )
+		return;
+	if ( [self liveModifierFlags] & FlycutHotkeyModifierMask ) {
+		if ( [[NSProcessInfo processInfo] systemUptime] >= [transaction modifierReleaseDeadline] ) {
+			NSLog(@"Paste as plain text cancelled: the hotkey's modifier keys stayed down");
+			NSBeep();
+			[self clearPasteTransactionIfCurrent:transaction];
+			return;
+		}
+		[self performSelector:@selector(pastePlainTextWhenModifiersAreReleased:) withObject:transaction
+				   afterDelay:kPlainPasteModifierCheckInterval];
+		return;
+	}
+	// The paste transaction's own path: the target must still be in front, the clipboard
+	// still Flycut's, Accessibility granted (-postCommandVToProcessIdentifier:).
+	[self completePasteInRememberedApplication:transaction];
+}
+
+- (void)restoreClipboardAfterPlainTextPaste:(FCPasteTransaction *)transaction
+{
+	if ( [transaction previousPasteboardItems] == nil ) {
+		// The clipboard was left as it was, or could not be saved: nothing goes back.
+		[self finishPasteTransactionKeepingSelection:transaction];
+		return;
+	}
+	[self performSelector:@selector(finishPlainTextPaste:) withObject:transaction afterDelay:kPlainPasteReadTimeout];
+}
+
+// The provider handed out the plain text. A read before Command-V (another clipboard tool)
+// is not the paste; the timeout stays.
+- (void)plainTextWasReadForTransaction:(FCPasteTransaction *)transaction
+{
+	if ( ![self pasteTransactionIsCurrent:transaction] || ![transaction commandVSent] )
+		return;
+	[NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishPlainTextPaste:) object:transaction];
+	[self performSelector:@selector(finishPlainTextPaste:) withObject:transaction afterDelay:kPlainPasteReadGrace];
+}
+
+// Puts the clipboard back, unless something was copied since Flycut's write
+// (-restorePasteboardForCancelledTransaction:).
+- (void)finishPlainTextPaste:(FCPasteTransaction *)transaction
+{
+	[self finishPasteTransactionKeepingSelection:transaction];
+}
+
+#pragma mark - Plain-text hotkey and the apps' own menus
+
+// The longest one read of an app's menus may take, and the most menu elements it reads. Reads
+// of running apps (Finder, TextEdit, Terminal, Firefox, an Electron app) took 8 to 230 ms for
+// 198 to 532 menu elements, the first read of an app the longest. A read cut short keeps what
+// it found.
+static const NSTimeInterval kFlycutMenuScanBudget = 0.5;
+static const NSUInteger kFlycutMenuScanElementLimit = 4000;
+// How many apps' key equivalents are kept; past that, the list starts over.
+static const NSUInteger kFlycutMenuShortcutCacheLimit = 64;
+
+// One running app: its process, bundle and version (a new version is a new process anyway,
+// but a process number can come back).
+static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
+{
+	NSURL *bundleURL = [application bundleURL];
+	NSString *version = bundleURL != nil ? [[NSBundle bundleWithURL:bundleURL] objectForInfoDictionaryKey:@"CFBundleVersion"] : nil;
+	return [NSString stringWithFormat:@"%d %@ %@", (int)[application processIdentifier],
+	        [application bundleIdentifier] ?: @"-", [version isKindOfClass:[NSString class]] ? version : @"-"];
+}
+
+- (NSNotificationCenter *)workspaceNotificationCenter
+{
+	return [[NSWorkspace sharedWorkspace] notificationCenter];
+}
+
+- (NSNotificationCenter *)keyboardLayoutNotificationCenter
+{
+	return [NSDistributedNotificationCenter defaultCenter];
+}
+
+// Never asks: the permission is requested where pasting needs it.
+- (BOOL)accessibilityIsTrusted
+{
+	return AXIsProcessTrustedWithOptions((CFDictionaryRef)@{(NSString *)kAXTrustedCheckOptionPrompt: @NO});
+}
+
+// From launch on, the plain-text hotkey follows the app in front: Flycut releases it while
+// that app's own menus use its keys (FlycutMenuShortcuts.h) and takes it back afterwards.
+- (void)watchFrontmostApplicationMenus
+{
+	if ( menuScanQueue == NULL ) {
+		menuScanQueue = dispatch_queue_create("com.Flycut.menuShortcutScan",
+			dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+		menuShortcutCache = [[NSMutableDictionary alloc] init];
+		NSNotificationCenter *center = [self workspaceNotificationCenter];
+		[center addObserver:self selector:@selector(frontmostApplicationActivated:)
+		               name:NSWorkspaceDidActivateApplicationNotification object:nil];
+		[center addObserver:self selector:@selector(applicationTerminated:)
+		               name:NSWorkspaceDidTerminateApplicationNotification object:nil];
+		[[self keyboardLayoutNotificationCenter] addObserver:self selector:@selector(keyboardLayoutDidChange:)
+		    name:(NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil];
+	}
+	[self frontmostApplicationDidChange:[self frontmostApplicationForPaste]];
+}
+
+- (void)frontmostApplicationActivated:(NSNotification *)notification
+{
+	[self frontmostApplicationDidChange:[[notification userInfo] objectForKey:NSWorkspaceApplicationKey]];
+}
+
+- (void)applicationTerminated:(NSNotification *)notification
+{
+	NSRunningApplication *application = [[notification userInfo] objectForKey:NSWorkspaceApplicationKey];
+	NSString *process = [NSString stringWithFormat:@"%d ", (int)[application processIdentifier]];
+	for ( NSString *key in [menuShortcutCache allKeys] )
+		if ( [key hasPrefix:process] )
+			[menuShortcutCache removeObjectForKey:key];
+}
+
+// The hotkey's key is matched by what it types in the current keyboard layout
+// (FlycutMenuCharacterForKeyCode), so another layout decides again, on the main thread.
+- (void)keyboardLayoutDidChange:(NSNotification *)notification
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[self updatePlainPasteHotKeyRegistration];
+	});
+}
+
+// What was read at the app's last activation applies at once; an app not read yet keeps
+// Flycut's hotkey until its menus are read. They are read again at each activation (menus
+// change), while the plain-text hotkey can be registered at all
+// (-updatePlainPasteHotKeyRegistration).
+- (void)frontmostApplicationDidChange:(NSRunningApplication *)application
+{
+	BOOL isFlycut = application == nil || [application processIdentifier] == [[NSProcessInfo processInfo] processIdentifier];
+	NSString *key = isFlycut ? nil : FlycutMenuShortcutCacheKey(application);
+	[frontmostMenuShortcutKey release];
+	frontmostMenuShortcutKey = [key retain];
+	[frontmostMenuApplication release];
+	frontmostMenuApplication = isFlycut ? nil : [application retain];
+	frontmostMenusRequested = NO;
+	// Accessibility is asked here, at each activation, and not at each recorder change.
+	plainPasteAccessibilityTrusted = [self accessibilityIsTrusted];
+	// A read not begun yet for the app before is dropped (-readFrontmostApplicationMenus).
+	__atomic_add_fetch(&menuScanGeneration, 1, __ATOMIC_SEQ_CST);
+	[self updatePlainPasteHotKeyRegistration];
+}
+
+// Reads the menus of the app in front, once per activation, off the main thread.
+- (void)readFrontmostApplicationMenus
+{
+	if ( frontmostMenuApplication == nil || menuScanQueue == NULL )
+		return;
+	frontmostMenusRequested = YES;
+	NSString *key = [[frontmostMenuShortcutKey copy] autorelease];
+	pid_t pid = [frontmostMenuApplication processIdentifier];
+	NSString *bundle = [frontmostMenuApplication bundleIdentifier] ?: @"an app without bundle identifier";
+	NSUInteger generation = __atomic_load_n(&menuScanGeneration, __ATOMIC_SEQ_CST);
+	dispatch_async(menuScanQueue, ^{
+		// Another app came forward before this read began; its own read follows.
+		if ( __atomic_load_n(&menuScanGeneration, __ATOMIC_SEQ_CST) != generation )
+			return;
+		NSDictionary *scan = nil;
+		@autoreleasepool {
+			scan = [[self scanMenuShortcutsOfProcess:pid] retain];
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self menuShortcutScan:scan finishedForKey:key bundle:bundle];
+		});
+		[scan release];
+	});
+}
+
+// Runs on the menu scan queue. The application element is the process's; the attributes
+// asked for are the menu bar and, per element, FlycutMenuScanAttributes() only.
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid
+{
+	AXUIElementRef application = AXUIElementCreateApplication(pid);
+	if ( application == NULL )
+		return nil;
+	AXUIElementSetMessagingTimeout(application, FlycutMenuScanMessagingTimeout);
+	NSDictionary *scan = FlycutScanMenuShortcuts((id)application, ^NSArray *(id element, NSArray *attributes) {
+		return FlycutAXReadMenuValues(element, attributes);
+	}, kFlycutMenuScanBudget, kFlycutMenuScanElementLimit);
+	CFRelease(application);
+	return scan;
+}
+
+- (void)menuShortcutScan:(NSDictionary *)scan finishedForKey:(NSString *)key bundle:(NSString *)bundle
+{
+	BOOL read = [[scan objectForKey:@"read"] boolValue];
+	BOOL complete = read && [[scan objectForKey:@"complete"] boolValue];
+	// A read that failed or was cut short keeps the last complete read of the same process,
+	// bundle and version (the key): it found every key equivalent then.
+	BOOL keepsEarlier = !complete && [[[menuShortcutCache objectForKey:key] objectForKey:@"complete"] boolValue];
+	if ( read && !keepsEarlier ) {
+		if ( [menuShortcutCache count] >= kFlycutMenuShortcutCacheLimit && [menuShortcutCache objectForKey:key] == nil )
+			[menuShortcutCache removeAllObjects];
+		[menuShortcutCache setObject:@{@"shortcuts": [scan objectForKey:@"shortcuts"] ?: @[], @"complete": @(complete)} forKey:key];
+	} else if ( !read && !keepsEarlier ) {
+		// No evidence now: Flycut keeps its hotkey for this app.
+		[menuShortcutCache removeObjectForKey:key];
+	}
+	BOOL front = [key isEqualToString:frontmostMenuShortcutKey];
+	if ( front )
+		[self updatePlainPasteHotKeyRegistration];
+	if ( !complete ) {
+		// The bundle identifier, time and size only: menus name windows and documents.
+		KeyCombo plain = FlycutKeyComboForDefaultsKey(FlycutPlainPasteHotkeyKey);
+		BOOL yields = FlycutMenuShortcutsContainHotkey([[menuShortcutCache objectForKey:key] objectForKey:@"shortcuts"], plain.code,
+			FlycutMenuCharacterForKeyCode(plain.code), plain.flags);
+		NSLog(@"Menu shortcut check for %@: %@ (%.0f ms, %lu menu elements)%@; %@", bundle,
+		      read ? @"cut short" : @"menus not read", [[scan objectForKey:@"seconds"] doubleValue] * 1000.0,
+		      (unsigned long)[[scan objectForKey:@"elements"] unsignedIntegerValue],
+		      keepsEarlier ? @", the last complete read stays" : @"",
+		      yields ? @"the app's own command gets the key" : @"Flycut keeps its hotkey");
+	}
+}
+
+// Whether the app in front has a menu command on the plain-text hotkey's keys, from what
+// was read of its menus (nothing read: no).
+- (BOOL)plainPasteHotkeyYieldsToFrontmostApplication:(KeyCombo)plain
+{
+	NSArray *shortcuts = frontmostMenuShortcutKey != nil ?
+		[[menuShortcutCache objectForKey:frontmostMenuShortcutKey] objectForKey:@"shortcuts"] : nil;
+	// The keyboard layout is asked only when there is something to match.
+	NSString *character = shortcuts != nil ? FlycutMenuCharacterForKeyCode(plain.code) : nil;
+	return FlycutPlainPasteYieldsToApp(frontmostMenuShortcutKey == nil, shortcuts, plain.code, character, plain.flags);
+}
+
+#pragma mark - Plain-text hotkey registration
+
+// The one place that decides whether the plain-text hotkey is registered. Its combination
+// is the stored or the factory one; the bezel's and the search window's hotkeys win, and so
+// does a menu command of the app in front on the same keys. Without Accessibility Flycut
+// cannot paste, so the keys stay the apps'; the permission is asked at each activation
+// (-frontmostApplicationDidChange:, at launch for the app in front). The menus of the app
+// in front are read only while the hotkey can be registered: once per activation, and at
+// once when it becomes possible.
+- (void)updatePlainPasteHotKeyRegistration
+{
+	KeyCombo plain = FlycutKeyComboForDefaultsKey(FlycutPlainPasteHotkeyKey);
+	KeyCombo main = mainRecorder != nil ? [mainRecorder keyCombo] : FlycutKeyComboForDefaultsKey(FlycutMainHotkeyKey);
+	KeyCombo search = searchRecorder != nil ? [searchRecorder keyCombo] : FlycutKeyComboForDefaultsKey(@"ShortcutRecorder searchHotkey");
+	BOOL usable = FlycutPlainPasteHotkeyIsWanted(plain.code, plain.flags, main.code, main.flags, search.code, search.flags) &&
+		plainPasteAccessibilityTrusted;
+	if ( usable && !frontmostMenusRequested )
+		[self readFrontmostApplicationMenus];
+	// The app in front keeps its own command on the same keys (-frontmostApplicationDidChange:).
+	BOOL wanted = usable && ![self plainPasteHotkeyYieldsToFrontmostApplication:plain];
+	NSInteger modifiers = (NSInteger)SRCocoaToCarbonFlags(plain.flags);
+	if ( plainPasteHotKey != nil ) {
+		if ( wanted && [[plainPasteHotKey keyCombo] keyCode] == plain.code && [[plainPasteHotKey keyCombo] modifiers] == modifiers )
+			return;
+		[[SGHotKeyCenter sharedCenter] unregisterHotKey:plainPasteHotKey];
+		[plainPasteHotKey release];
+		plainPasteHotKey = nil;
+	}
+	if ( !wanted )
+		return;
+	plainPasteHotKey = [[SGHotKey alloc] initWithIdentifier:@"plainPasteHotKey"
+	                                               keyCombo:[SGKeyCombo keyComboWithKeyCode:plain.code modifiers:modifiers]];
+	[plainPasteHotKey setName:@"Paste as Plain Text HotKey"];
+	[plainPasteHotKey setTarget:self];
+	[plainPasteHotKey setAction:@selector(hitPlainPasteHotKey:)];
+	[[SGHotKeyCenter sharedCenter] registerHotKey:plainPasteHotKey];
 }
 
 - (IBAction)toggleMainHotKey:(id)sender
@@ -4940,7 +5559,8 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 
 - (void)setHotKeyPreferenceForRecorder:(SRRecorderControl *)aRecorder {
     NSString *key = aRecorder == mainRecorder ? @"ShortcutRecorder mainHotkey" :
-                    aRecorder == searchRecorder ? @"ShortcutRecorder searchHotkey" : nil;
+                    aRecorder == searchRecorder ? @"ShortcutRecorder searchHotkey" :
+                    aRecorder == plainPasteRecorder ? FlycutPlainPasteHotkeyKey : nil;
     if (key == nil)
         return;
     // The registered shortcut applies while none is stored, so a shortcut
@@ -4956,7 +5576,22 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
     [[NSUserDefaults standardUserDefaults] setObject:hotKeyDict forKey:key];
 }
 
+// One combination, one Flycut hotkey: a recorder refuses one that another Flycut hotkey
+// uses (ShortcutRecorder then shows the reason in its alert).
 - (BOOL)shortcutRecorder:(SRRecorderControl *)aRecorder isKeyCode:(NSInteger)keyCode andFlagsTaken:(NSUInteger)flags reason:(NSString **)aReason {
+	NSArray *recorders = @[mainRecorder ?: (id)[NSNull null], searchRecorder ?: (id)[NSNull null], plainPasteRecorder ?: (id)[NSNull null]];
+	NSArray *names = @[@"Main Hotkey", @"search hotkey", @"Paste as Plain Text hotkey"];
+	for (NSUInteger i = 0; i < [recorders count]; i++) {
+		SRRecorderControl *other = [recorders objectAtIndex:i];
+		if ( other == (id)[NSNull null] || other == aRecorder )
+			continue;
+		KeyCombo combo = [other keyCombo];
+		if ( FlycutHotkeysCollide(keyCode, flags, combo.code, combo.flags) ) {
+			if ( aReason != NULL )
+				*aReason = [NSString stringWithFormat:@"it is Flycut's %@", [names objectAtIndex:i]];
+			return YES;
+		}
+	}
 	return NO;
 }
 
@@ -4970,7 +5605,11 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 		NSLog(@"Search recorder keyCombo changed");
 		[self toggleSearchHotKey: aRecorder];
 		[self setHotKeyPreferenceForRecorder: aRecorder];
+	} else if (aRecorder == plainPasteRecorder) {
+		[self setHotKeyPreferenceForRecorder: aRecorder];
 	}
+	// The bezel's and the search window's hotkeys win over the plain-text one.
+	[self updatePlainPasteHotKeyRegistration];
 	[self updateRestoreDefaultButtons];
 }
 
@@ -5036,6 +5675,8 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+	// A paste still under way ends first: a plain-text paste puts the clipboard back.
+	[self cancelPendingPasteCompletion];
 	// Closing the list ends its session: image files of rows deleted there go now.
 	[listController close];
 	[flycutOperator applicationWillTerminate];
@@ -5046,6 +5687,9 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 	[[SGHotKeyCenter sharedCenter] unregisterHotKey: searchHotKey];
 	[searchHotKey release];
 	searchHotKey = nil;
+	[[SGHotKeyCenter sharedCenter] unregisterHotKey: plainPasteHotKey];
+	[plainPasteHotKey release];
+	plainPasteHotKey = nil;
 	[self hideBezel];
 	[self hideSearchWindow];
 	[[NSDistributedNotificationCenter defaultCenter]
@@ -5056,6 +5700,8 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 		removeObserver:self
 				  name:@"AppleSelectedInputSourcesChangedNotification"
 				object:nil];
+	[[self keyboardLayoutNotificationCenter] removeObserver:self
+		name:(NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil];
 }
 
 #pragma mark - Search Hotkey Methods

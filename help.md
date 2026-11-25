@@ -6,13 +6,15 @@ Copy the same way as always.
 
 Paste the same way as always.
 
-Press the Main Hotkey (Shift-Command-V, by default) to access your clipboard history. Or just click the Flycut icon in the menu bar.
+Press the Main Hotkey (Control-Option-Command-V by default) to access your clipboard history. Or just click the Flycut icon in the menu bar.
+
+If you used Flycut before, your Main Hotkey stays as it was: Shift-Command-V, or the one you chose. To move to the new default, click the arrow next to the Main Hotkey in Preferences.
 
 **The Bezel**
 
 The Bezel is what you see when you press the Main Hotkey. It's the semi-transparent box that appears in the middle of your screen, showing you your clipboard history. Use the arrow keys to step through your history.
 
-If the "sticky bezel" option is enabled, there is no need to hold the command key. When you find something you want to paste, press Return and it is pasted while the Bezel closes automatically. If you don't want to paste, just press the Esc key.
+If the "sticky bezel" option is enabled, there is no need to hold the hotkey's modifier keys. When you find something you want to paste, press Return and it is pasted while the Bezel closes automatically. If you don't want to paste, just press the Esc key.
 
 **Bezel Keystrokes**
 
@@ -68,6 +70,20 @@ Here's a complete list of keys you can use in the Bezel.
 
 Press the Search Hotkey (Control-Shift-S by default) to open the search window. Type to filter your clipboard history, use the arrow keys to navigate results and press Return to paste the selected item. You can change or clear the shortcut under "Search clipboard hotkey:" in Preferences.
 
+**Paste as Plain Text**
+
+Press the Paste as Plain Text hotkey (Option-Shift-Command-V by default, the shortcut Apple uses for "Paste and Match Style") to paste what is on the clipboard now, without its formatting such as fonts, colors and links, into the app you are working in. Command-V still pastes it with its formatting. You can change or clear it under Hotkeys in Preferences.
+
+For formatted text, Flycut puts the plain text on the clipboard for the paste and then puts back what you had copied: right after the app has read the plain text, or after three seconds if no app reads it. If you copy something else in the meantime, your new copy stays. If what you had copied cannot be read back in full (an app left a format on the clipboard without its data), the plain text is pasted and stays on the clipboard. Neither the plain text nor what Flycut puts back is added to your clipboard history; a copy you made just before is added once, as usual. Text without formatting, such as a password from a password manager, is pasted as it is, and the clipboard is not touched. If the clipboard holds no text (a picture, files from the Finder, or nothing), you hear the alert sound and nothing is pasted. The hotkey works while clipboard tracking is paused and needs the same Accessibility permission as pasting from the Bezel; while the Bezel, the search window or the clipping list is open, it only plays the alert sound.
+
+Putting back what you had copied counts as a new copy for other apps: a password manager that clears the clipboard after a while may no longer clear its copy if that copy also had formatting, a copy from a private window in Safari or Chrome no longer expires, another clipboard manager may record it once more, and the app you copied from is no longer the owner of the clipboard.
+
+Flycut leaves this hotkey to the app in front when one of that app's menu commands uses the same keys: in TextEdit, Mail, Notes and Safari, Option-Shift-Command-V stays their own "Paste and Match Style", and in the Finder its "Paste Exactly". In apps without such a command, such as Terminal, Firefox and VS Code, Flycut's paste runs. To know, Flycut reads the keyboard shortcuts in the menus of the app in front each time an app comes to the front, never the menu titles; this needs the Accessibility permission. Without it Flycut cannot paste, so it leaves this hotkey to the apps; once you allow it, Flycut takes the hotkey the next time you switch to another app.
+
+Shortcuts that are not in an app's menus are invisible to Flycut, such as those of web pages (Google Docs) or VS Code's own keybindings; there, Flycut's hotkey wins while it is set. The first time an app comes to the front after it or Flycut started, reading its menus takes a moment (up to a quarter of a second in the apps tried), and a key press in that moment still goes to Flycut. If an app changes its menus while it is in front, Flycut notices the next time the app comes to the front.
+
+On a new install Flycut no longer uses Shift-Command-V, so it does what each app makes of it again: the paste without formatting of Google Docs, Chrome and Firefox, "Paste as Quotation" in Mail, "Paste Selection" in Terminal and the Markdown preview in VS Code. If you used Flycut before and Shift-Command-V opens your Bezel, it stays that way, and Paste as Plain Text is on Option-Shift-Command-V for you too. If your Main Hotkey or Search Hotkey already was Option-Shift-Command-V, it stays there, and Paste as Plain Text starts without a hotkey.
+
 **Text Formatting**
 
 Flycut preserves the formatting (RTF and HTML) of copied text, so pasting an older clipping into a rich text editor keeps its bold, fonts, links, and colors. Plain-text-only targets are unaffected – they always receive the plain text. RTF and HTML are each kept up to 1 MiB; a larger format is dropped, and the plain text is always kept. Formatting data can contain more than the visible text, such as hidden markup or links; previews and search show the plain text only.
@@ -117,7 +133,7 @@ The preferences panel allows you to customize settings including:
 - Removing duplicate clippings
 - Skipping password manager entries
 
-A setting that differs from its factory value shows a small round arrow next to it (tooltip "Restore Default"). Click the arrow to go back to the default; for the two "Save … to:" folders that is the Desktop. The arrow disappears once the default is back.
+A setting that differs from its factory value shows a small round arrow next to it (tooltip "Restore Default"). Click the arrow to go back to the default; for the two "Save … to:" folders that is the Desktop. The arrow disappears once the default is back. While another Flycut hotkey uses the default of a hotkey, the arrow next to that hotkey is dimmed and its tooltip says why; give the other hotkey a different combination first.
 
 The two "Save … to:" buttons show the name of their folder; a long name is shortened in the middle ("…"). Point at a button to see the folder's full path.
 
