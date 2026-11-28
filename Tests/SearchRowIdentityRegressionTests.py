@@ -74,6 +74,7 @@ static BOOL otherAppInFront, pasteScheduled;
 @interface FCSearchController : AppController
 @property(copy) NSString *placed;
 - (void)prepare:(FCSearchOperator *)op query:(NSString *)query;
+- (NSArray *)shownTitles;
 @end
 @implementation FCSearchController
 - (void)prepare:(FCSearchOperator *)op query:(NSString *)query {
@@ -82,6 +83,7 @@ static BOOL otherAppInFront, pasteScheduled;
     FCSearchField *field = [FCSearchField new]; field.stringValue = query;
     searchWindowSearchField = (id)field;
 }
+- (NSArray *)shownTitles { return searchResults; }
 - (void)addClipToPasteboard:(NSString *)text { self.placed = text; }
 // #4 writes text with its rich data through the two-argument variant; the
 // clipboard write stays this fixture's recorded boundary.
@@ -113,19 +115,33 @@ static FlycutClipping *clip(NSString *text) {
 int main(int argc, const char **argv) { @autoreleasepool {
     NSString *mode = @(argv[1]);
     FCSearchOperator *op = [FCSearchOperator new];
-    op.clippings = [NSMutableArray arrayWithArray:@[clip(@"same title\nA"),clip(@"same title\nB"),clip(@"other")]];
+    // A and B look the same in the search window: their first line fills the preview.
+    op.clippings = [NSMutableArray arrayWithArray:@[clip(@"same title, long enough to fill the preview\nA"),
+                                                    clip(@"same title, long enough to fill the preview\nB"),clip(@"other")]];
+    if ([mode isEqual:@"one-line-titles"])
+        op.clippings = [NSMutableArray arrayWithArray:@[clip(@"Hallo,\n\nAnna, das Treffen ist morgen."),
+                                                        clip(@"Hallo,\r\nBernd, die Rechnung ist da.")]];
     FCSearchController *controller = [FCSearchController new];
     [controller prepare:op query:[mode isEqual:@"filtered"] ? @"same" : [mode isEqual:@"no-match"] ? @"no such clipping" : @""];
     [controller updateSearchResults];
+    if ([mode isEqual:@"one-line-titles"]) {
+        // Each row shows all lines of its clipping, joined by single spaces.
+        NSArray *want = @[@"Hallo, Anna, das Treffen ist morgen.", @"Hallo, Bernd, die Rechnung ist da."];
+        if (![[controller shownTitles] isEqual:want]) { fprintf(stderr,"search rows show %s\n",[[[controller shownTitles] description] UTF8String]); return 14; }
+        printf("PASS search titles one-line\n");
+        return 0;
+    }
+    // The identity cases need two rows that look the same.
+    if (![[op.clippings[0] displayString] isEqual:[op.clippings[1] displayString]]) { fprintf(stderr,"rows A and B look different\n"); return 15; }
     if ([mode isEqual:@"own-window"] || [mode isEqual:@"prefs-behind"]) [controller setValue:[[FCShownWindow new] autorelease] forKey:@"prefsPanel"];
     otherAppInFront = [mode isEqual:@"prefs-behind"];
     if ([mode isEqual:@"own-window"] || [mode isEqual:@"flycut-windowless"] || [mode isEqual:@"prefs-behind"])
         [controller rememberFrontmostApplicationForPaste];
     if ([mode isEqual:@"deleted"]) [op.clippings removeObjectAtIndex:1];
-    else [op.clippings insertObject:clip(@"same title\nin-flight arrival") atIndex:0];
+    else [op.clippings insertObject:clip(@"same title, long enough to fill the preview\nin-flight arrival") atIndex:0];
     [controller searchWindowItemSelected:nil];
     BOOL nothing = [mode isEqual:@"deleted"] || [mode isEqual:@"no-match"];
-    BOOL correct = nothing ? controller.placed == nil : [controller.placed isEqual:@"same title\nB"];
+    BOOL correct = nothing ? controller.placed == nil : [controller.placed isEqual:@"same title, long enough to fill the preview\nB"];
     if (!correct) { fprintf(stderr,"selected displayed identity B redirected: %s\n",[controller.placed UTF8String]); return 11; }
     // This fixture opens no paste transaction, so a placed row ends with that line and its beep.
     if (beeps != (([mode isEqual:@"own-window"] || [mode isEqual:@"flycut-windowless"] || [mode isEqual:@"prefs-behind"]) ? 0 : 1)) { fprintf(stderr,"%d beep(s) for mode %s\n",beeps,argv[1]); return 12; }
@@ -166,5 +182,9 @@ class SearchRowIdentityRegressionTests(unittest.TestCase):
         self.assertEqual(run.stderr.count(line), 0, run.stderr[-2000:])
     def test_return_without_a_matching_row_pastes_nothing_and_beeps(self):
         self.check_mode('no-match')
+    # A row shows all lines of its clipping, each line break one space and empty lines
+    # left out, so clippings that start with the same greeting differ.
+    def test_search_rows_show_all_lines_of_a_clipping_joined_by_spaces(self):
+        self.check_mode('one-line-titles')
 if __name__ == '__main__':
     unittest.main()

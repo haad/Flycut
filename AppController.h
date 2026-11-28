@@ -61,6 +61,11 @@
     id statusItemMouseDownMonitor;
     // When the mouse-down monitor last finished with a press (seconds since startup).
     NSTimeInterval statusItemMouseDownHandledAt;
+    // A press in another display's menu bar moves the list there; while the status item's
+    // window has not got there yet, the list waits (-waitForStatusItemOnDisplayOfPress:).
+    BOOL listWaitsForStatusItem;
+    BOOL listOpensBelowPress;
+    NSPoint listMovePressPoint;
     NSMenuItem *clipboardTrackingMenuItem;
     NSButton *menuIconCustomColorsCheckbox;
     NSColorWell *menuIconActiveColorWell;

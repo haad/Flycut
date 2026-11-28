@@ -86,7 +86,7 @@ A favorite shows a filled star at the left, where a menu shows a checkmark. The 
 
 Drag an item out of the list into another app or the Finder to drop its content there; a picture becomes an image file in the Finder, and text becomes a text clipping. The item stays in the list. Drag a favorite up or down to reorder your favorites, or drag a history item into the favorites to make it a favorite at that place; the history itself stays in time order. If you have no favorites yet, dropping an item at the very top makes it the first one.
 
-Type to filter both lists. Click the icon again, click outside the list or switch to another app to close it.
+Type to filter both lists. Click the icon again, click outside the list or switch to another app to close it. With displays that have their own menu bars, clicking the icon in another display's menu bar moves the list there.
 
 "Display in menu:" in Preferences sets how many rows the list shows before it scrolls: 20 by default, at most as many as fit on the screen. The list always holds all your clippings.
 

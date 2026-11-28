@@ -23,6 +23,25 @@
   answered does nothing more as the button's action. A press long after the list closed,
   or stamped 0, opens it again; so does a click on the status item after a press
   elsewhere closed the list.
+- With two displays (separate Spaces), both menu bars show the status item, and its window
+  sits in one of them. A press on the icon in the other display's menu bar reaches the
+  list's global monitor there first; AppKit then moves the status item's window into that
+  menu bar and hands the press to Flycut. One such press moves the list to that display,
+  below the icon, as a menu would; so does a press that reaches Flycut only through the
+  status item while it sits on another display than the list. A press that arrives before
+  the status item got there opens the list as soon as it got there, or below the press on
+  that display if it does not within a moment (right below that display's menu bar, also
+  when it is lower than the status item is high; as far below the top as the status item is
+  high when that menu bar hides itself); a second press meanwhile leaves the list closed,
+  and so does a display unplugged meanwhile (the list opens below the status item). After
+  such an opening below the press, a press on the icon there closes the list, and one on
+  the icon where the status item is moves it there. A press on the icon of the list's own
+  display still closes it, and a press on another item in the other display's menu bar or
+  in a window there closes it as any press elsewhere does; a press on the list's icon more
+  than a moment after a press on another item in the other display's menu bar is the
+  second click and never opens the list there. Layouts: displays side by side (tops
+  aligned or not), directly above and below the main one, and one whose menu bar hides
+  itself. help.md says that the icon in another display's menu bar moves the list there.
 - A click on the status item while the bezel is shown: the list's panel takes key focus
   from the bezel, which closes the bezel. When it showed the favorites, the history is the
   current list again. Flycut is not hidden then, which would close the list again, and
@@ -46,6 +65,11 @@ center is a private one, so another application becoming active in the session c
 close the list (it closes on NSWorkspaceDidActivateApplicationNotification). Activation and window
 ordering are counted and never performed. The list's global mouse-down monitor is not
 installed in the system: its handler is kept and called with a press in screen coordinates.
+For the cases with two displays, the screens production code sees (+[NSScreen screens],
++mainScreen, a window's -screen, when the call comes from this fixture's binary) are two
+stand-in displays of a fixed layout; AppKit's own calls get the session's real screens, so
+the result does not depend on the displays of the session. The status item's window is
+moved between their menu bars with -setFrameOrigin:, which posts NSWindowDidMoveNotification.
 """
 
 from __future__ import annotations
@@ -62,6 +86,8 @@ FIXTURE = r'''
 #import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <dlfcn.h>
+#import <mach-o/ldsyms.h>
 #import "FixtureIsolation.h"
 #import "AppController.h"
 #import "FlycutOperator.h"
@@ -166,11 +192,61 @@ static void FCHide(id self, SEL _cmd, id sender) {
 static FCMemoryImageStore *gImageStore;
 static id FCMemorySharedStore(id object, SEL selector) { return gImageStore; }
 
+// The workspace's notification center as Flycut's code sees it: a center of the fixture's
+// own, so that applications activating elsewhere in the session never reach the list. AppKit
+// asks the workspace's center a private question too: a display change from the window
+// server, while the run loop spins, asks it whether a subsystem has observers
+// (-_checkForObserversOfSubsystem:, which a plain NSNotificationCenter does not know, so a
+// real display event once ended the fixture). The stand-in answers that it has none, so
+// AppKit posts nothing into it and a real display event cannot reach the list either.
+@interface FCWorkspaceStandInCenter : NSNotificationCenter
+@end
+@implementation FCWorkspaceStandInCenter
+- (BOOL)_checkForObserversOfSubsystem:(int)subsystem { (void)subsystem; return NO; }
+@end
 static NSNotificationCenter *gWorkspaceCenter;
 static id FCWorkspaceCenter(id self, SEL _cmd) { return gWorkspaceCenter; }
 
 static IMP gSaveEngine;
 static void FCLoggedSaveEngine(id self, SEL _cmd) { [gLog addObject:@"save"]; ((void (*)(id, SEL))gSaveEngine)(self, _cmd); }
+
+// Two displays as production code sees them: +[NSScreen screens], +mainScreen and a
+// window's -screen answer with these stand-ins while a layout is set and the call comes
+// from this binary (Flycut's sources and the fixture). AppKit's own calls get the real
+// screens: it asks a screen for more than its frames.
+@interface FCFakeScreen : NSScreen {
+@public
+    NSRect frameRect, visibleRect;
+}
+@end
+@implementation FCFakeScreen
+- (NSRect)frame { return frameRect; }
+- (NSRect)visibleFrame { return visibleRect; }
+@end
+static NSArray *gScreens;   // nil: every caller gets the real screens
+static IMP gRealScreens, gRealMainScreen, gRealWindowScreen;
+static BOOL FromThisBinary(void *returnAddress) {
+    Dl_info info;
+    return dladdr(returnAddress, &info) != 0 && info.dli_fbase == (const void *)&_mh_execute_header;
+}
+static id FCScreens(id self, SEL _cmd) {
+    if (gScreens != nil && FromThisBinary(__builtin_return_address(0))) return gScreens;
+    return ((id (*)(id, SEL))gRealScreens)(self, _cmd);
+}
+static id FCMainScreen(id self, SEL _cmd) {
+    if (gScreens != nil && FromThisBinary(__builtin_return_address(0))) return [gScreens objectAtIndex:0];
+    return ((id (*)(id, SEL))gRealMainScreen)(self, _cmd);
+}
+static id FCWindowScreen(id self, SEL _cmd) {
+    if (gScreens != nil && FromThisBinary(__builtin_return_address(0))) {
+        NSRect frame = [(NSWindow *)self frame];
+        NSPoint centre = NSMakePoint(NSMidX(frame), NSMidY(frame));
+        for (FCFakeScreen *screen in gScreens)
+            if (NSPointInRect(centre, screen->frameRect)) return screen;
+        return nil;
+    }
+    return ((id (*)(id, SEL))gRealWindowScreen)(self, _cmd);
+}
 
 static void Swizzle(Class cls, SEL selector, IMP imp) {
     Method m = class_getInstanceMethod(cls, selector);
@@ -198,9 +274,12 @@ static void InstallBoundaries(void) {
                              (IMP)FCAddGlobalMonitor);
     gRemoveMonitor = method_setImplementation(class_getClassMethod([NSEvent class], @selector(removeMonitor:)), (IMP)FCRemoveMonitor);
     // Applications activating elsewhere in the session must not reach the list.
-    gWorkspaceCenter = [[NSNotificationCenter alloc] init];
+    gWorkspaceCenter = [[FCWorkspaceStandInCenter alloc] init];
     Swizzle([NSWorkspace class], @selector(notificationCenter), (IMP)FCWorkspaceCenter);
     Swizzle([NSApplication class], @selector(hide:), (IMP)FCHide);
+    gRealScreens = method_setImplementation(class_getClassMethod([NSScreen class], @selector(screens)), (IMP)FCScreens);
+    gRealMainScreen = method_setImplementation(class_getClassMethod([NSScreen class], @selector(mainScreen)), (IMP)FCMainScreen);
+    gRealWindowScreen = method_setImplementation(class_getInstanceMethod([NSWindow class], @selector(screen)), (IMP)FCWindowScreen);
     Method save = class_getInstanceMethod([FlycutOperator class], @selector(saveEngine));
     gSaveEngine = method_setImplementation(save, (IMP)FCLoggedSaveEngine);
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -235,7 +314,16 @@ static void InstallBoundaries(void) {
 - (BOOL)captureFrozen;
 @end
 
+// The delay the controller asks the run loop for when the list waits for the status item
+// (-openListBelowMovePress): the case that pins the wait's length reads it here, since a
+// busy machine fires the timer later than asked.
+static NSTimeInterval gMoveWaitDelay = -1;
 @implementation FCStateController
+- (void)performSelector:(SEL)selector withObject:(id)object afterDelay:(NSTimeInterval)delay {
+    if (sel_isEqual(selector, sel_registerName("openListBelowMovePress")))
+        gMoveWaitDelay = delay;
+    [super performSelector:selector withObject:object afterDelay:delay];
+}
 - (void)installOperator:(FlycutOperator *)op {
     flycutOperator = op;
     _placed = [[NSMutableArray alloc] init];
@@ -365,6 +453,112 @@ static void ClickStatusItem(FCStateController *c) {
     Post(Mouse(NSEventTypeLeftMouseUp, NSMakePoint(-20000, -20000), 0));
     [c handleStatusItemEvent:Mouse(NSEventTypeLeftMouseDown, NSZeroPoint, 0)];
     DrainEvents();
+}
+static void Spin(NSTimeInterval seconds) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while ([until timeIntervalSinceNow] > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+}
+// A list that opens below the press opens when the controller's wait for the status item ends,
+// a run-loop timer that a busy machine can fire after a fixed spin is over. Setups that need
+// the list open there spin at least `seconds`, then until it is open, at most 5 s more.
+static void SpinUntilOpen(FlycutListController *list, NSTimeInterval seconds) {
+    Spin(seconds);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+    while (![list isOpen] && [deadline timeIntervalSinceNow] > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+}
+// The press the menu bar hands to the status item (its release outside the list).
+static void HandOver(FCStateController *c, NSTimeInterval timestamp) {
+    Post(Mouse(NSEventTypeLeftMouseUp, NSMakePoint(-20000, -20000), 0));
+    [c handleStatusItemEvent:MouseAt(NSEventTypeLeftMouseDown, NSZeroPoint, 0, timestamp)];
+    DrainEvents();
+}
+// Another application's mouse-down, as the list's global monitor gets it.
+static void GlobalPress(NSPoint screen, NSTimeInterval timestamp) {
+    if (gGlobalHandler == nil) { fprintf(stderr, "FAIL setup: no global monitor installed\n"); exit(44); }
+    gGlobalHandler(MouseAt(NSEventTypeLeftMouseDown, screen, 0, timestamp));
+}
+
+// Two displays A (main) and B. Icons are the status item's window origin in each menu bar
+// (the off-screen button is 24 x 22 pt).
+typedef struct {
+    const char *name;
+    NSRect frameA, visibleA, frameB, visibleB;
+    NSPoint iconA, iconB, otherItemB, windowB;   // otherItemB: another application's item in B's menu bar
+} FCDisplays;
+static const FCDisplays gDisplays[] = {
+    // A 1920 x 1080 main display and a built-in one with a taller menu bar (notch) right of
+    // it, tops aligned.
+    {"built-in display right of the main one", {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1056}},
+     {{1920, -37}, {1728, 1117}}, {{1920, -37}, {1728, 1080}}, {1391, 1056}, {3120, 1050}, {2900, 1062}, {2900, 700}},
+    // The second display left of the main one and lower: its menu bar lies far below A's.
+    {"second display left of the main one, lower", {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1056}},
+     {{-1440, -300}, {1440, 900}}, {{-1440, -300}, {1440, 876}}, {1391, 1056}, {-500, 578}, {-900, 590}, {-900, 100}},
+    // A display directly above the main one (its bottom edge is A's top edge) and one
+    // directly below it (its top edge is A's bottom edge).
+    {"second display directly above the main one", {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1056}},
+     {{0, 1080}, {1920, 1080}}, {{0, 1080}, {1920, 1056}}, {1391, 1056}, {1500, 2136}, {1300, 2148}, {900, 1500}},
+    {"second display directly below the main one", {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1056}},
+     {{0, -1080}, {1920, 1080}}, {{0, -1080}, {1920, 1056}}, {1391, 1056}, {1500, -24}, {1300, -12}, {900, -500}},
+    // A display right of the main one whose menu bar hides itself: its visible frame is the
+    // whole display, and the menu bar shows over its top while the pointer is there.
+    {"second display right of the main one, its menu bar hidden", {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1056}},
+     {{1920, 0}, {1920, 1080}}, {{1920, 0}, {1920, 1080}}, {1391, 1056}, {3120, 1058}, {2900, 1069}, {2900, 700}},
+};
+static const size_t gDisplayLayouts = sizeof(gDisplays) / sizeof(gDisplays[0]);
+static FCFakeScreen *gScreenA, *gScreenB;
+static void UseDisplays(const FCDisplays *d) {
+    gScreenA = [[FCFakeScreen alloc] init];
+    gScreenA->frameRect = d->frameA;
+    gScreenA->visibleRect = d->visibleA;
+    gScreenB = [[FCFakeScreen alloc] init];
+    gScreenB->frameRect = d->frameB;
+    gScreenB->visibleRect = d->visibleB;
+    [gScreens release];
+    gScreens = [[NSArray alloc] initWithObjects:gScreenA, gScreenB, nil];
+}
+// AppKit moves the status item's window into a menu bar (NSWindowDidMoveNotification).
+static void PlaceStatusItem(FCStateController *c, NSPoint origin) { [[[c item] hostWindow] setFrameOrigin:origin]; }
+static NSPoint IconCentre(NSPoint origin) { return NSMakePoint(origin.x + 12, origin.y + 11); }
+// The list is open below the icon at `icon` on `screen`: at the icon's left edge, its top
+// 4 pt below the icon or the menu bar, inside that display.
+static BOOL OpenBelow(FlycutListController *list, FCFakeScreen *screen, NSPoint icon, NSString **detail) {
+    NSRect panel = [[list panel] frame];
+    CGFloat top = MIN(icon.y, NSMaxY(screen->visibleRect)) - 4;
+    *detail = [NSString stringWithFormat:@"open %d, panel %@; want left %g, top %g inside %@", [list isOpen],
+               NSStringFromRect(panel), icon.x, top, NSStringFromRect(screen->frameRect)];
+    return [list isOpen] && NSMinX(panel) == icon.x && NSMaxY(panel) == top && NSContainsRect(screen->frameRect, panel);
+}
+// The list opened below a press at `at` on `screen` (the status item did not get there):
+// its left edge within the status item's width left of the press, its top 4 pt below that
+// display's menu bar, or, when the menu bar hides itself (visible frame = frame), 4 pt below
+// as far down from the display's top as the status item is high.
+static BOOL OpenBelowPress(FlycutListController *list, FCFakeScreen *screen, NSPoint at, CGFloat itemHeight, NSString **detail) {
+    NSRect panel = [[list panel] frame];
+    CGFloat menuBarBottom = NSMaxY(screen->visibleRect) < NSMaxY(screen->frameRect) ? NSMaxY(screen->visibleRect)
+                                                                                     : NSMaxY(screen->frameRect) - itemHeight;
+    CGFloat top = menuBarBottom - 4;
+    *detail = [NSString stringWithFormat:@"open %d, panel %@, press at %@; want top %g inside %@", [list isOpen],
+               NSStringFromRect(panel), NSStringFromPoint(at), top, NSStringFromRect(screen->frameRect)];
+    return [list isOpen] && NSContainsRect(screen->frameRect, panel) && NSMinX(panel) <= at.x && NSMinX(panel) >= at.x - 24 &&
+           NSMaxY(panel) == top;
+}
+static NSString *In(const FCDisplays *d, NSString *detail) {
+    return [NSString stringWithFormat:@"%s: %@", d->name, detail ?: @""];
+}
+// Each case starts from a list opened by a click on the icon where the status item is, a
+// moment after any earlier close (so no earlier close can take that click as its own).
+static FlycutListController *OpenOn(FCStateController *c, const FCDisplays *d, FCFakeScreen *screen, NSPoint icon) {
+    if ([[c list] isOpen]) [[c list] close];
+    PlaceStatusItem(c, icon);
+    Post(Mouse(NSEventTypeLeftMouseUp, NSMakePoint(-20000, -20000), 0));
+    [c handleStatusItemEvent:MouseAt(NSEventTypeLeftMouseDown, NSZeroPoint, 0, Now() + 1.0)];
+    DrainEvents();
+    NSString *detail = nil;
+    if (!OpenBelow([c list], screen, icon, &detail) || gGlobalHandler == nil) {
+        fprintf(stderr, "FAIL setup: the list did not open below the icon: %s\n", [In(d, detail) UTF8String]);
+        exit(40);
+    }
+    return [c list];
 }
 // The status item handler also reads the live modifier keys (CGEventSourceFlagsState is
 // redirected here at compile time): the session's real keyboard, which other software may
@@ -652,6 +846,300 @@ int main(int argc, const char *argv[]) {
             [NSThread sleepForTimeInterval:0.6];
             [c statusItemButtonPressed:nil];
             Expect(![list isOpen], "a moment later the action closes the list", nil);
+        } else if (strcmp(mode, "press-on-another-display-moves-the-list") == 0) {
+            // Two displays with separate Spaces show the status item in both menu bars; its
+            // window sits in one of them. A press on the icon in the other display's menu bar
+            // reaches the list's global monitor there first (another process's event), the
+            // panel loses key focus, and AppKit moves the status item's window into that menu
+            // bar and hands the press to Flycut (system log of a live run: the monitor's close,
+            // the focus loss 5 ms and the status item's press 53 ms after it). One press moves
+            // the list to that display, below the icon, as a menu would. Each case starts
+            // with the list opened by a click on the icon where the status item is.
+            gRealOpening = YES;
+            NSString *detail = nil;
+            for (size_t n = 0; n < gDisplayLayouts; n++) {
+                const FCDisplays *d = &gDisplays[n];
+                UseDisplays(d);
+                FlycutListController *list = OpenOn(c, d, gScreenA, d->iconA);
+                NSTimeInterval pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                PanelLosesKeyFocus(list);
+                Expect(![list isOpen], "the press on the icon in the other display's menu bar closes the list where it was", In(d, nil));
+                PlaceStatusItem(c, d->iconB);
+                HandOver(c, pressed + 0.05);
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail),
+                       "and the same press opens it below the icon on that display", In(d, detail));
+                Expect([c captureFrozen], "capture is frozen while the moved list is open", In(d, nil));
+                // Back to the main display.
+                list = OpenOn(c, d, gScreenB, d->iconB);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconA), pressed);
+                PlaceStatusItem(c, d->iconA);
+                HandOver(c, pressed + 0.05);
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail), "one press on the main display's icon moves it back there", In(d, detail));
+                // The press reaches Flycut only through the status item, which AppKit moved to
+                // the display pressed: after the panel lost key focus to it, or with the list
+                // still open.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                PanelLosesKeyFocus(list);
+                if ([list isOpen]) { fprintf(stderr, "FAIL setup: losing key focus did not close the list\n"); return 42; }
+                PlaceStatusItem(c, d->iconB);
+                HandOver(c, Now());
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail),
+                       "a press that took key focus first moves the list to the status item's display", In(d, detail));
+                list = OpenOn(c, d, gScreenB, d->iconB);
+                PlaceStatusItem(c, d->iconA);
+                HandOver(c, Now());
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail),
+                       "a press that finds the list open on another display than the status item's moves it there", In(d, detail));
+                // The button's action (a press the mouse-down monitor did not see) does the same.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                [NSThread sleepForTimeInterval:0.6];   // right after the monitor's press, the action is that press again
+                GlobalPress(IconCentre(d->iconB), Now());
+                PlaceStatusItem(c, d->iconB);
+                [c statusItemButtonPressed:nil];
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail), "the same press as the button's action moves the list", In(d, detail));
+                [list close];
+            }
+        } else if (strcmp(mode, "press-on-another-display-before-the-status-item-got-there") == 0) {
+            // The press may reach Flycut while the status item's window still sits in the menu
+            // bar the list was open below. The list does not open there again: it opens below
+            // the icon on the pressed display once the status item got there, or below the
+            // press on that display if it does not within a moment.
+            gRealOpening = YES;
+            NSString *detail = nil;
+            for (size_t n = 0; n < gDisplayLayouts; n++) {
+                const FCDisplays *d = &gDisplays[n];
+                UseDisplays(d);
+                FlycutListController *list = OpenOn(c, d, gScreenA, d->iconA);
+                NSTimeInterval pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                Expect(![list isOpen], "while the status item is still on the list's display, the list does not open there again", In(d, nil));
+                PlaceStatusItem(c, d->iconB);
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail),
+                       "it opens below the icon on the pressed display as soon as the status item got there", In(d, detail));
+                // The status item does not get there.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                NSPoint at = NSMakePoint(d->iconB.x + 18, d->iconB.y + 11);
+                pressed = Now();
+                GlobalPress(at, pressed);
+                gMoveWaitDelay = -1;
+                HandOver(c, pressed + 0.05);
+                Expect(gMoveWaitDelay > 0 && gMoveWaitDelay <= 0.25, "the list waits for the status item a moment, at most 0.25 s",
+                       In(d, [NSString stringWithFormat:@"asked for %g s", gMoveWaitDelay]));
+                SpinUntilOpen(list, 0.6);
+                Expect(OpenBelowPress(list, gScreenB, at, 22, &detail),
+                       "if it does not get there within a moment, the list opens below the press on the pressed display", In(d, detail));
+                // A second press while the list waits leaves it closed, as a second click.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                HandOver(c, pressed + 0.2);
+                Expect(![list isOpen], "a second press while the list waits for the status item leaves it closed", In(d, nil));
+                Spin(0.6);
+                PlaceStatusItem(c, d->iconB);
+                Expect(![list isOpen] && ![c captureFrozen], "and nothing opens it later", In(d, nil));
+                if ([list isOpen]) [list close];
+                // The same through the button's action (a press the mouse-down monitor did not see).
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                [NSThread sleepForTimeInterval:0.6];   // right after the monitor's press, the action is that press again
+                GlobalPress(IconCentre(d->iconB), Now());
+                [c statusItemButtonPressed:nil];
+                Expect(![list isOpen], "the button's action waits for the status item too", In(d, nil));
+                [c statusItemButtonPressed:nil];
+                Expect(![list isOpen], "and a second action while it waits leaves the list closed", In(d, nil));
+                Spin(0.6);
+                PlaceStatusItem(c, d->iconB);
+                Expect(![list isOpen], "and nothing opens it later (action)", In(d, nil));
+                if ([list isOpen]) [list close];
+                // A press in the topmost row of the other display's menu bar (its frame's top
+                // edge) is a press on that display too.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(NSMakePoint(IconCentre(d->iconB).x, NSMaxY(d->frameB)), pressed);
+                HandOver(c, pressed + 0.05);
+                PlaceStatusItem(c, d->iconB);
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail),
+                       "a press in the topmost row of the other display's menu bar moves the list there too", In(d, detail));
+                if ([list isOpen]) [list close];
+                // After an opening below the press, the status item's window is still in the
+                // menu bar the list was open below. A press on the icon the list opened below
+                // is the second click: it closes the list, and nothing opens it again.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                SpinUntilOpen(list, 0.4);
+                if (!OpenBelowPress(list, gScreenB, IconCentre(d->iconB), 22, &detail)) {
+                    fprintf(stderr, "FAIL setup: the list did not open below the press: %s\n", [In(d, detail) UTF8String]);
+                    return 43;
+                }
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                detail = [NSString stringWithFormat:@"open %d, panel %@", [list isOpen], NSStringFromRect([[list panel] frame])];
+                Expect(![list isOpen], "after an opening below the press, a press on the icon there closes the list", In(d, detail));
+                Spin(0.4);
+                detail = [NSString stringWithFormat:@"open %d, panel %@", [list isOpen], NSStringFromRect([[list panel] frame])];
+                Expect(![list isOpen] && ![c captureFrozen], "and nothing opens it again", In(d, detail));
+                if ([list isOpen]) [list close];
+                // A press on the icon where the status item is moves such a list there.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                SpinUntilOpen(list, 0.4);
+                if (!OpenBelowPress(list, gScreenB, IconCentre(d->iconB), 22, &detail)) {
+                    fprintf(stderr, "FAIL setup: the list did not open below the press: %s\n", [In(d, detail) UTF8String]);
+                    return 43;
+                }
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconA), pressed);
+                Expect([list isOpen], "the global monitor leaves a press on the status item to the status item", In(d, nil));
+                HandOver(c, pressed + 0.05);
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail),
+                       "after an opening below the press, a press on the icon where the status item is moves the list there",
+                       In(d, detail));
+                // Those presses leave nothing behind: a later press that took key focus first and
+                // that the status item brings from the other display still moves the list.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                PanelLosesKeyFocus(list);
+                PlaceStatusItem(c, d->iconB);
+                HandOver(c, Now());
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail),
+                       "after that, a press that took key focus first still moves the list to the status item's display", In(d, detail));
+                if ([list isOpen]) [list close];
+                // After an opening below the press, a click into a window on that display closes
+                // the list as any press elsewhere. Only a press in that display's menu bar is the
+                // second click, so a press on the icon where the status item is, a moment later,
+                // opens the list below it.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                SpinUntilOpen(list, 0.4);
+                if (!OpenBelowPress(list, gScreenB, IconCentre(d->iconB), 22, &detail)) {
+                    fprintf(stderr, "FAIL setup: the list did not open below the press: %s\n", [In(d, detail) UTF8String]);
+                    return 43;
+                }
+                [NSThread sleepForTimeInterval:0.6];   // well past the press that opened it
+                pressed = Now();
+                GlobalPress(d->windowB, pressed);
+                Expect(![list isOpen], "after an opening below the press, a click into a window on that display closes the list",
+                       In(d, nil));
+                HandOver(c, pressed + 0.2);
+                Spin(0.4);
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail),
+                       "and a press on the icon where the status item is, 0.2 s after that click, opens the list below it",
+                       In(d, detail));
+                if ([list isOpen]) [list close];
+                // The pressed display is unplugged while the list waits: the list opens below the
+                // status item where it is, never on a display that is gone.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                [gScreens release];
+                gScreens = [[NSArray alloc] initWithObjects:gScreenA, nil];
+                SpinUntilOpen(list, 0.4);
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail),
+                       "with the pressed display unplugged during the wait, the list opens below the status item", In(d, detail));
+                if ([list isOpen]) [list close];
+            }
+        } else if (strcmp(mode, "press-on-the-same-display-or-another-item-keeps-the-list-closed") == 0) {
+            // What stays as on one display: a press on the icon of the display the list is open
+            // on closes it; a press on another application's item in the other display's menu
+            // bar, or in a window there, closes it as any press elsewhere.
+            gRealOpening = YES;
+            NSString *detail = nil;
+            for (size_t n = 0; n < gDisplayLayouts; n++) {
+                const FCDisplays *d = &gDisplays[n];
+                UseDisplays(d);
+                FlycutListController *list = OpenOn(c, d, gScreenA, d->iconA);
+                NSTimeInterval pressed = Now();
+                GlobalPress(IconCentre(d->iconA), pressed);
+                Expect([list isOpen], "the global monitor leaves a press on the icon to the status item", In(d, nil));
+                HandOver(c, pressed + 0.05);
+                Spin(0.6);
+                Expect(![list isOpen], "a press on the icon of the display the list is open on closes it, and it stays closed", In(d, nil));
+                list = OpenOn(c, d, gScreenB, d->iconB);
+                pressed = Now();
+                GlobalPress(IconCentre(d->iconB), pressed);
+                HandOver(c, pressed + 0.05);
+                Spin(0.6);
+                Expect(![list isOpen], "the same on the other display once the list is open there", In(d, nil));
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                GlobalPress(d->otherItemB, Now());
+                Spin(0.6);
+                Expect(![list isOpen], "a press on another item in the other display's menu bar closes the list, and nothing opens it again",
+                       In(d, nil));
+                HandOver(c, Now());
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail), "a later click on the icon opens it below the icon", In(d, detail));
+                pressed = Now();
+                GlobalPress(d->windowB, pressed);
+                Expect(![list isOpen], "a press in a window on the other display closes the list", In(d, nil));
+                HandOver(c, pressed + 0.05);
+                Expect(OpenBelow(list, gScreenA, d->iconA, &detail), "a click on the icon right after it opens the list below the icon",
+                       In(d, detail));
+                [list close];
+            }
+        } else if (strcmp(mode, "press-on-the-icon-a-moment-after-another-item-in-another-menu-bar") == 0) {
+            // A press on another application's item in the other display's menu bar closes the
+            // list; for a moment it may still be a press on Flycut's icon there, which the menu
+            // bar hands to the status item about 50 ms later. A press on the icon of the list's
+            // own display, where the status item is, that comes later than that is the second
+            // click: the list stays closed, and it never opens on the other display.
+            gRealOpening = YES;
+            NSString *detail = nil;
+            for (size_t n = 0; n < gDisplayLayouts; n++) {
+                const FCDisplays *d = &gDisplays[n];
+                UseDisplays(d);
+                FlycutListController *list = OpenOn(c, d, gScreenA, d->iconA);
+                NSTimeInterval pressed = Now();
+                GlobalPress(d->otherItemB, pressed);
+                HandOver(c, pressed + 0.3);
+                Expect(![list isOpen], "a press on the list's icon 0.3 s after a press on another item in the other display's menu bar "
+                       "leaves the list closed", In(d, nil));
+                Spin(0.4);
+                detail = [NSString stringWithFormat:@"open %d, panel %@", [list isOpen], NSStringFromRect([[list panel] frame])];
+                Expect(![list isOpen] && ![c captureFrozen], "and nothing opens it on the other display", In(d, detail));
+                if ([list isOpen]) [list close];
+                // The other way round: a press on another item in the menu bar of the list's own
+                // display, then one on the icon in the other display's menu bar, where AppKit
+                // moved the status item for it. The list moves there, as for any press on that icon.
+                list = OpenOn(c, d, gScreenA, d->iconA);
+                pressed = Now();
+                GlobalPress(NSMakePoint(d->iconA.x - 200, d->iconA.y + 11), pressed);
+                PlaceStatusItem(c, d->iconB);
+                HandOver(c, pressed + 0.1);
+                Expect(OpenBelow(list, gScreenB, d->iconB, &detail), "a press on the icon in the other display's menu bar right after "
+                       "a press on another item in the list's menu bar moves the list there", In(d, detail));
+                if ([list isOpen]) [list close];
+            }
+        } else if (strcmp(mode, "press-on-another-display-whose-menu-bar-is-lower") == 0) {
+            // The main display is a built-in one with a notch: its menu bar and the status item
+            // are 37 pt high. The other display's menu bar is 24 pt high, tops aligned. When
+            // the status item does not get to the pressed display in time, the list opens right
+            // below that display's menu bar, not as far below its top as the status item is high.
+            gRealOpening = YES;
+            static const FCDisplays notch = {"built-in display with a notch as the main one, a display right of it",
+                {{0, 0}, {1728, 1117}}, {{0, 0}, {1728, 1080}}, {{1728, 37}, {1920, 1080}}, {{1728, 37}, {1920, 1056}},
+                {1200, 1080}, {3000, 1093}, {2900, 1105}, {2900, 700}};
+            UseDisplays(&notch);
+            [[[c item] hostWindow] setContentSize:NSMakeSize(24, 37)];
+            [[[c item] button] setFrameSize:NSMakeSize(24, 37)];
+            NSString *detail = nil;
+            FlycutListController *list = OpenOn(c, &notch, gScreenA, notch.iconA);
+            NSPoint at = NSMakePoint(notch.iconB.x + 12, notch.iconB.y + 12);
+            NSTimeInterval pressed = Now();
+            GlobalPress(at, pressed);
+            HandOver(c, pressed + 0.05);
+            SpinUntilOpen(list, 0.4);
+            Expect(OpenBelowPress(list, gScreenB, at, 37, &detail),
+                   "the list opened below the press starts right below that display's lower menu bar", In(&notch, detail));
+            if ([list isOpen]) [list close];
         } else if (strcmp(mode, "list-opens-while-pinned-bezel-shows-favorites") == 0) {
             // The bezel pinned on the favorites (hotkey, "f", Space), then a click on the
             // status item: the list's panel takes key focus, the bezel resigns and closes
@@ -746,6 +1234,18 @@ MODES = {
         "a press the menu bar hands over after the list's global monitor saw it must close the list and keep it closed",
     "second-click-through-the-action":
         "a press that closed the list on one path must not open it as the button's action (one press, one answer)",
+    "press-on-another-display-moves-the-list":
+        "one press on the status item's icon in another display's menu bar must move the open list there, below the icon",
+    "press-on-another-display-before-the-status-item-got-there":
+        "a press on another display's icon that reaches Flycut before the status item got there must open the list on that display, "
+        "and a press on that icon must then close it",
+    "press-on-the-icon-a-moment-after-another-item-in-another-menu-bar":
+        "a press on the list's icon a moment after a press on another item in the other display's menu bar must leave it closed "
+        "(the other way round, the list moves)",
+    "press-on-another-display-whose-menu-bar-is-lower":
+        "a list opened below the press must start right below that display's menu bar",
+    "press-on-the-same-display-or-another-item-keeps-the-list-closed":
+        "a press on the icon of the list's display, or elsewhere on another display, must close the list as before",
     "list-opens-while-pinned-bezel-shows-favorites":
         "the list opening while a pinned bezel shows the favorites must end the Favorites view",
     "list-opened-over-the-bezel-stays-open":
@@ -788,7 +1288,8 @@ class MenuListOpenStateTests(unittest.TestCase):
 
     def run_mode(self, mode: str) -> None:
         self.assertEqual(self.build.returncode, 0, self.build.stderr[-4000:])
-        run = subprocess.run([str(self.binary), mode], cwd=ROOT, text=True, capture_output=True, timeout=60)
+        # A hang guard only: the waiting cases' mode takes about 40 s, more on a busy machine.
+        run = subprocess.run([str(self.binary), mode], cwd=ROOT, text=True, capture_output=True, timeout=300)
         self.assertEqual(run.returncode, 0, f"{MODES[mode]}; exit={run.returncode}\n{run.stdout}{run.stderr}")
 
     def test_pause_changes_while_open_retitle_the_pause_row(self) -> None:
@@ -822,6 +1323,29 @@ class MenuListOpenStateTests(unittest.TestCase):
 
     def test_one_press_on_the_monitor_and_the_action_is_answered_once(self) -> None:
         self.run_mode("second-click-through-the-action")
+
+    def test_one_press_on_the_icon_in_another_displays_menu_bar_moves_the_list_there(self) -> None:
+        # The user's report with two displays: a click on Flycut's icon in the other
+        # display's menu bar only closed the list, a second click opened it there.
+        self.run_mode("press-on-another-display-moves-the-list")
+
+    def test_a_press_that_arrives_before_the_status_item_reached_the_pressed_display_opens_the_list_there(self) -> None:
+        self.run_mode("press-on-another-display-before-the-status-item-got-there")
+
+    def test_a_press_on_the_lists_own_display_or_elsewhere_on_another_display_closes_it_as_before(self) -> None:
+        self.run_mode("press-on-the-same-display-or-another-item-keeps-the-list-closed")
+
+    def test_a_press_on_the_icon_a_moment_after_another_item_in_another_menu_bar_leaves_the_list_closed(self) -> None:
+        self.run_mode("press-on-the-icon-a-moment-after-another-item-in-another-menu-bar")
+
+    def test_a_list_opened_below_the_press_starts_right_below_a_lower_menu_bar(self) -> None:
+        self.run_mode("press-on-another-display-whose-menu-bar-is-lower")
+
+    def test_help_says_that_the_icon_in_another_displays_menu_bar_moves_the_list(self) -> None:
+        lines = (ROOT / "help.md").read_text(encoding="utf-8").splitlines()
+        self.assertIn("Type to filter both lists. Click the icon again, click outside the list or switch to another app to "
+                      "close it. With displays that have their own menu bars, clicking the icon in another display's menu "
+                      "bar moves the list there.", lines)
 
     def test_list_opening_while_the_pinned_bezel_shows_favorites_restores_the_history(self) -> None:
         self.run_mode("list-opens-while-pinned-bezel-shows-favorites")

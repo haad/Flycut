@@ -410,6 +410,129 @@ static NSArray *InkSpan(NSBitmapImageRep *rep, CGFloat x0pt, CGFloat x1pt, NSRec
         if ([dev[i] doubleValue] >= 0.3 * peak) { if (first < 0) first = i; last = i; }
     return @[@((x0 + first) / 2.0), @((x0 + last + 1) / 2.0)];
 }
+// On a screen of backing scale 1 (a 1920x1080 display) the highlighted row's trash looked
+// squashed. The same drawing as DrawPanel at a chosen backing scale (1 = one
+// pixel per point), and the appearances the row must work in: light, dark, and both with
+// Increase Contrast. +appearanceNamed: answers plain Aqua for the high-contrast names
+// offscreen; AppKit's accessibility variants come from private class methods (probe only).
+static NSBitmapImageRep *DrawPanelAtScale(NSView *content, NSInteger scale) {
+    NSRect b = [content bounds];
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)NSWidth(b) * scale
+        pixelsHigh:(NSInteger)NSHeight(b) * scale bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0] autorelease];
+    [rep setSize:b.size];
+    [content cacheDisplayInRect:b toBitmapImageRep:rep];
+    return rep;
+}
+// FixtureIsolation.h pins every window's backing scale at 2. For the 1x drawing the open
+// list's panel alone reports 1, as on a 1x screen, so its views align to whole points.
+static CGFloat gPanelBackingScale;
+static IMP gWindowBackingScale;
+static CGFloat ProbeWindowBackingScale(id self, SEL _cmd) {
+    if (gPanelBackingScale > 0 && gController != nil && self == (id)[gController panel]) return gPanelBackingScale;
+    return ((CGFloat (*)(id, SEL))gWindowBackingScale)(self, _cmd);
+}
+static void TellBackingChanged(NSView *view) {
+    [view viewDidChangeBackingProperties];
+    [view setNeedsLayout:YES];
+    [view setNeedsDisplay:YES];
+    for (NSView *sub in [view subviews]) TellBackingChanged(sub);
+}
+static void SetPanelBackingScale(NSWindow *panel, CGFloat scale) {
+    gPanelBackingScale = scale;
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidChangeBackingPropertiesNotification object:panel];
+    TellBackingChanged([panel contentView]);
+    [[panel contentView] layoutSubtreeIfNeeded];
+}
+static NSAppearance *ProbeAppearance(BOOL dark, BOOL increaseContrast) {
+    if (!increaseContrast) return [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    SEL sel = NSSelectorFromString(dark ? @"_darkAquaAppearanceWithAccessibility:" : @"_aquaAppearanceWithAccessibility:");
+    if (![NSAppearance respondsToSelector:sel]) return nil;
+    return ((NSAppearance *(*)(id, SEL, BOOL))objc_msgSend)([NSAppearance class], sel, YES);
+}
+// The trash's ink in a drawing of the given scale, inside the trash button's rect (points,
+// top-down): its box in pixels (a pixel is ink where a channel deviates from the highlight
+// at bgPoint by at least a quarter of the strongest deviation) and, for the can's body
+// (below the lid: the lower 60% of the box), the mean deviation per pixel column. The
+// strokes of the body are the runs of columns at or above half the profile's maximum;
+// two runs count as separate strokes when the profile between them falls to 60% of the
+// lower run's peak or less. The walls are the outermost columns at or above half the
+// maximum; the inner strokes are the profile's peaks between the walls at or above half
+// the maximum, two of them separate when the profile between them falls to 60% of the
+// lower peak or less (a wall and the stroke next to it can share a run, so runs alone
+// would count a wall as a stroke).
+static NSDictionary *TrashInk(NSBitmapImageRep *rep, NSInteger scale, NSRect trash, NSPoint bgPoint) {
+    NSInteger x0 = (NSInteger)floor(NSMinX(trash) * scale), x1 = (NSInteger)ceil(NSMaxX(trash) * scale);
+    NSInteger y0 = (NSInteger)floor(NSMinY(trash) * scale), y1 = (NSInteger)ceil(NSMaxY(trash) * scale);
+    NSUInteger bg[5] = {0};
+    [rep getPixel:bg atX:(NSInteger)(bgPoint.x * scale) y:(NSInteger)(bgPoint.y * scale)];
+    NSInteger w = x1 - x0, h = y1 - y0;
+    if (w <= 0 || h <= 0 || w > 200 || h > 200) return nil;
+    CGFloat dev[200][200] = {{0}}, peak = 0;
+    for (NSInteger y = 0; y < h; y++)
+        for (NSInteger x = 0; x < w; x++) {
+            NSUInteger p[5] = {0};
+            [rep getPixel:p atX:x0 + x y:y0 + y];
+            CGFloat d = 0;
+            for (int c = 0; c < 3; c++) d = MAX(d, fabs((CGFloat)p[c] - (CGFloat)bg[c]));
+            dev[y][x] = d;
+            peak = MAX(peak, d);
+        }
+    if (peak < 40) return nil;
+    NSInteger left = w, right = -1, top = h, bottom = -1;
+    for (NSInteger y = 0; y < h; y++)
+        for (NSInteger x = 0; x < w; x++)
+            if (dev[y][x] >= 0.25 * peak) { left = MIN(left, x); right = MAX(right, x); top = MIN(top, y); bottom = MAX(bottom, y); }
+    NSInteger boxH = bottom - top + 1, bodyTop = top + (NSInteger)ceil(0.4 * boxH);
+    NSMutableArray *profile = [NSMutableArray array];
+    CGFloat maxProfile = 0;
+    for (NSInteger x = left; x <= right; x++) {
+        CGFloat sum = 0;
+        for (NSInteger y = bodyTop; y <= bottom; y++) sum += dev[y][x];
+        CGFloat mean = sum / (bottom - bodyTop + 1);
+        [profile addObject:@(round(mean))];
+        maxProfile = MAX(maxProfile, mean);
+    }
+    NSMutableArray *runs = [NSMutableArray array];   // {first, last, peak}
+    for (NSInteger i = 0; i < (NSInteger)[profile count]; i++) {
+        CGFloat v = [profile[i] doubleValue];
+        if (v < 0.5 * maxProfile) continue;
+        NSMutableArray *last = [runs lastObject];
+        if (last && [last[1] integerValue] == i - 1) { last[1] = @(i); last[2] = @(MAX([last[2] doubleValue], v)); }
+        else [runs addObject:[NSMutableArray arrayWithArray:@[@(i), @(i), @(v)]]];
+    }
+    NSInteger strokes = [runs count] ? 1 : 0;
+    for (NSUInteger k = 1; k < [runs count]; k++) {
+        CGFloat valley = 1e9;
+        for (NSInteger i = [runs[k - 1][1] integerValue] + 1; i < [runs[k][0] integerValue]; i++) valley = MIN(valley, [profile[i] doubleValue]);
+        if (valley <= 0.6 * MIN([runs[k - 1][2] doubleValue], [runs[k][2] doubleValue])) strokes++;
+    }
+    NSInteger wallLeft = -1, wallRight = -1, n = (NSInteger)[profile count];
+    for (NSInteger i = 0; i < n; i++)
+        if ([profile[i] doubleValue] >= 0.5 * maxProfile) { if (wallLeft < 0) wallLeft = i; wallRight = i; }
+    NSMutableArray *peaks = [NSMutableArray array];
+    for (NSInteger i = wallLeft + 1; wallLeft >= 0 && i < wallRight; i++) {
+        CGFloat v = [profile[i] doubleValue];
+        if (v >= 0.5 * maxProfile && v > [profile[i - 1] doubleValue] && v >= [profile[i + 1] doubleValue]) [peaks addObject:@(i)];
+    }
+    NSInteger innerStrokes = [peaks count] ? 1 : 0;
+    for (NSUInteger k = 1; k < [peaks count]; k++) {
+        NSInteger a = [peaks[k - 1] integerValue], b = [peaks[k] integerValue];
+        CGFloat valley = 1e9;
+        for (NSInteger i = a + 1; i < b; i++) valley = MIN(valley, [profile[i] doubleValue]);
+        if (valley <= 0.6 * MIN([profile[a] doubleValue], [profile[b] doubleValue])) innerStrokes++;
+    }
+    return @{@"width": @(right - left + 1), @"height": @(boxH), @"left": @((x0 + left) / (CGFloat)scale),
+             @"right": @((x0 + right + 1) / (CGFloat)scale), @"top": @((y0 + top) / (CGFloat)scale),
+             @"bottom": @((y0 + bottom + 1) / (CGFloat)scale), @"profile": profile, @"strokes": @(strokes),
+             @"innerStrokes": @(innerStrokes),
+             @"background": [NSString stringWithFormat:@"%lu/%lu/%lu", (unsigned long)bg[0], (unsigned long)bg[1], (unsigned long)bg[2]]};
+}
+// The trash is drawn crisp at 1x: its ink 10 px or wider, with two separate inner strokes
+// (the first two of the symbol's three inner strokes share a 2 px run there).
+static BOOL TrashInkCrisp(NSDictionary *ink) {
+    return ink != nil && [ink[@"width"] integerValue] >= 10 && [ink[@"innerStrokes"] integerValue] >= 2;
+}
 // Row views of the list drawn alone on white, one 24 pt row under the other (top-down, 2x),
 // the reference for the title font's capital letters and baseline in the same row code.
 @interface FCWhiteView : NSView
@@ -519,6 +642,8 @@ int main(int argc, const char **argv) {
         method_setImplementation(class_getInstanceMethod([NSView class], @selector(beginDraggingSessionWithItems:event:source:)),
                                  (IMP)RecordDragBegin);
         gIsKeyWindow = method_setImplementation(class_getInstanceMethod([NSWindow class], @selector(isKeyWindow)), (IMP)ProbeIsKeyWindow);
+        gWindowBackingScale = method_setImplementation(class_getInstanceMethod([NSWindow class], @selector(backingScaleFactor)),
+                                                       (IMP)ProbeWindowBackingScale);
         gDeletedImages = [NSMutableArray new];
         gAnnouncements = [NSMutableArray new];
         gSteps = [NSMutableArray new];
@@ -705,6 +830,113 @@ int main(int argc, const char **argv) {
         [scroll setScrollerStyle:NSScrollerStyleOverlay];
         [scroll tile];
         [[gController tableView] reloadData];
+
+        // The trash on a screen of backing scale 1 (a 1920x1080 display), where it looked
+        // squashed. One point below the menu font (12 pt) the
+        // symbol rasterised to a block 8 px wide whose inner strokes ran together; at the menu
+        // font's 13 pt, the star's size, its ink is 10 px wide with two
+        // separate inner strokes. The real highlighted row of the open list, drawn at 1x in light,
+        // dark and both with Increase Contrast. At 2x the larger glyph ends 0.5 pt further
+        // right than at 12 pt: 14 pt before the list's right edge (was 14.5), also beside a
+        // classic scroll bar; the title still ends where it did, 4 pt before the trash's hit area.
+        {
+            NSView *content = [panel contentView];
+            [content layoutSubtreeIfNeeded];
+            FlycutListEntryView *row = EntryView(6);   // the highlighted row, after the reload above
+            NSAppearance *saved = [[panel appearance] retain];
+            NSRect trash = [[row trashButton] convertRect:[[row trashButton] bounds] toView:content];
+            NSPoint bg = NSMakePoint(NSMinX(trash) - 3, NSMidY(trash));
+            NSMutableArray *looks = [NSMutableArray array];
+            BOOL crisp = YES;
+            for (NSUInteger k = 0; k < 4; k++) {
+                BOOL dark = (k & 1) != 0, contrast = (k & 2) != 0;
+                NSAppearance *look = ProbeAppearance(dark, contrast);
+                if (look == nil) { crisp = NO; [looks addObject:@"no appearance"]; continue; }
+                [panel setAppearance:look];
+                SetPanelBackingScale(panel, 1);
+                NSBitmapImageRep *rep1x = DrawPanelAtScale(content, 1);
+                SetPanelBackingScale(panel, 0);
+                NSDictionary *ink = TrashInk(rep1x, 1, trash, bg);
+                crisp &= TrashInkCrisp(ink) && ![[row trashButton] isHidden];
+                [looks addObject:[NSString stringWithFormat:@"%@%@ (highlight %@): %@x%@ px, profile %@, %@ runs, %@ inner strokes", dark ? @"dark" : @"light",
+                                  contrast ? @" contrast" : @"", ink[@"background"], ink[@"width"], ink[@"height"],
+                                  [ink[@"profile"] componentsJoinedByString:@" "], ink[@"strokes"], ink[@"innerStrokes"]]];
+            }
+            [panel setAppearance:saved];
+            [saved release];
+            [content layoutSubtreeIfNeeded];
+            Check(crisp, @"pixels at 1x: the highlighted row's trash is drawn crisp, its ink 10 px or wider with two separate inner strokes, light and dark, also with Increase Contrast",
+                  [looks componentsJoinedByString:@"; "]);
+            // The count itself: a can drawn at 1x with its lid, two walls and ONE inner stroke
+            // has three runs in its column profile (walls included) but one inner stroke, and
+            // must not pass as crisp.
+            NSBitmapImageRep *can = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:30 pixelsHigh:30
+                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+                bytesPerRow:0 bitsPerPixel:0] autorelease];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:can]];
+            [[NSColor colorWithDeviceRed:0 green:0.44 blue:0.96 alpha:1] setFill];
+            NSRectFill(NSMakeRect(0, 0, 30, 30));
+            [[NSColor whiteColor] setFill];
+            NSRectFill(NSMakeRect(10, 20, 10, 1));   // lid (bottom-up coordinates)
+            NSRectFill(NSMakeRect(11, 9, 1, 10));    // left wall
+            NSRectFill(NSMakeRect(18, 9, 1, 10));    // right wall
+            NSRectFill(NSMakeRect(14, 10, 2, 8));    // the one inner stroke
+            NSRectFill(NSMakeRect(11, 9, 8, 1));     // bottom
+            [NSGraphicsContext restoreGraphicsState];
+            NSDictionary *oneStroke = TrashInk(can, 1, NSMakeRect(5, 5, 20, 20), NSMakePoint(2, 15));
+            Check(oneStroke != nil && [oneStroke[@"strokes"] integerValue] == 3 && [oneStroke[@"innerStrokes"] integerValue] == 1 &&
+                  !TrashInkCrisp(oneStroke),
+                  @"the 1x check counts only the inner strokes: a can with one inner stroke between its walls does not pass",
+                  [NSString stringWithFormat:@"%@x%@ px, profile %@, %@ runs, %@ inner strokes", oneStroke[@"width"], oneStroke[@"height"],
+                   [oneStroke[@"profile"] componentsJoinedByString:@" "], oneStroke[@"strokes"], oneStroke[@"innerStrokes"]]);
+            NSImageSymbolConfiguration *trashSize = [[[row trashButton] image] symbolConfiguration];
+            Check(trashSize != nil && [trashSize isEqual:[[[row starButton] image] symbolConfiguration]],
+                  @"the trash's symbol has the star's size, weight and scale (the menu font's size)",
+                  [NSString stringWithFormat:@"trash %@ / star %@", trashSize, [[[row starButton] image] symbolConfiguration]]);
+            NSDictionary *ink2 = TrashInk(DrawPanelAtScale(content, 2), 2, trash, bg);
+            [scroll setScrollerStyle:NSScrollerStyleLegacy];
+            [scroll tile];
+            [[gController tableView] reloadData];
+            [content layoutSubtreeIfNeeded];
+            FlycutListEntryView *legacyRow = EntryView(6);
+            NSRect legacyTrash = [[legacyRow trashButton] convertRect:[[legacyRow trashButton] bounds] toView:content];
+            NSDictionary *legacyInk = TrashInk(DrawPanelAtScale(content, 2), 2, legacyTrash, NSMakePoint(NSMinX(legacyTrash) - 3, NSMidY(legacyTrash)));
+            CGFloat clipRight = NSMaxX([[scroll contentView] convertRect:[[scroll contentView] bounds] toView:content]);
+            [scroll setScrollerStyle:NSScrollerStyleOverlay];
+            [scroll tile];
+            [[gController tableView] reloadData];
+            [content layoutSubtreeIfNeeded];
+            CGFloat right = [ink2[@"right"] doubleValue], legacyGap = clipRight - [legacyInk[@"right"] doubleValue];
+            FlycutListEntryView *after = EntryView(6);
+            CGFloat titleEnd = NSMaxX([[after titleField] frame]), trashStart = NSMinX([[after trashButton] frame]);
+            Check(ink2 != nil && legacyInk != nil && fabs(right - 370) <= 0.25 && fabs(legacyGap - 14) <= 0.25 &&
+                  titleEnd == 351 && trashStart == 355,
+                  @"pixels at 2x: the trash's glyph ends 14 pt before the list's edge, also beside a classic scroll bar; the title ends 4 pt before the trash",
+                  [NSString stringWithFormat:@"2x ink %@-%@ x %@-%@ pt (%@x%@ px); classic scroll bar: clip ends %.1f, ink ends %@, gap %.2f; "
+                   "title ends %.1f, trash's hit area starts %.1f", ink2[@"left"], ink2[@"right"], ink2[@"top"], ink2[@"bottom"], ink2[@"width"],
+                   ink2[@"height"], clipRight, legacyInk[@"right"], legacyGap, titleEnd, trashStart]);
+        }
+
+        // The one-line preview: a clipping whose text has several lines shows all of them in its
+        // row, joined by single spaces without the empty lines, cut after 40 characters; VoiceOver
+        // reads the same text. Row 8's clipping gets such a text through the real data path.
+        {
+            NSIndexSet *row8 = [NSIndexSet indexSetWithIndex:8], *column0 = [NSIndexSet indexSetWithIndex:0];
+            FlycutClipping *clipping = [(FlycutClipListRow *)[[[gController clipList] rows] objectAtIndex:8] clipping];
+            NSString *before = [[[clipping contents] retain] autorelease];
+            [clipping setContents:@"Hallo,\n\nAnna, das Treffen ist morgen.\r\n  Bis dann"];
+            [[gController tableView] reloadDataForRowIndexes:row8 columnIndexes:column0];
+            FlycutListEntryView *v = EntryView(8);
+            NSString *want = @"Hallo, Anna, das Treffen ist morgen. Bis\u2026";
+            Check([[[v titleField] stringValue] isEqualToString:want] && [[v accessibilityLabel] isEqualToString:want] &&
+                  [[[[v titleField] cell] accessibilityValue] isEqualToString:want],
+                  @"a clipping of several lines shows them joined by spaces in its row, also to VoiceOver",
+                  [NSString stringWithFormat:@"title \"%@\", label \"%@\", value \"%@\"", [[v titleField] stringValue], [v accessibilityLabel],
+                   [[[v titleField] cell] accessibilityValue]]);
+            [clipping setContents:before];
+            [[gController tableView] reloadDataForRowIndexes:row8 columnIndexes:column0];
+        }
 
         // In pixels (sight test of the v4 renders: "Das Auge ist nicht bündig, die Such-Lupe
         // oben nicht in der Spalte und auch die Sterne minimal links"): the drawn ink of the

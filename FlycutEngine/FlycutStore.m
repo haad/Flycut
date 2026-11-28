@@ -424,6 +424,51 @@
     return returnArray;
 }
 
+// The words of a search that has whitespace, longest first; nil for a search without
+// whitespace.
+static NSArray *FlycutSearchWords(NSString *search)
+{
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    if ([search rangeOfCharacterFromSet:spaces].location == NSNotFound)
+        return nil;
+    NSMutableArray *words = [NSMutableArray array];
+    for (NSString *word in [search componentsSeparatedByCharactersInSet:spaces])
+        if ([word length] > 0)
+            [words addObject:word];
+    [words sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [@([b length]) compare:@([a length])];
+    }];
+    return words;
+}
+
+// Whether a search can match whitespace that the joined text leaves out or changes: one
+// that starts or ends with whitespace or holds a line break. Any other match in the text
+// is also a match in the joined text.
+static BOOL FlycutSearchCanMatchDroppedWhitespace(NSString *search)
+{
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger length = [search length];
+    return length > 0 && ([spaces characterIsMember:[search characterAtIndex:0]] ||
+                          [spaces characterIsMember:[search characterAtIndex:length - 1]] ||
+                          [search rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound);
+}
+
+// A text clipping matches a search when its text contains it. A search with whitespace
+// (`words` not nil) also matches the text joined into one line the way its row shows it,
+// so text that a row shows across a line break is found, in the whole text. A text that
+// lacks the longest word can contain neither, so it is passed over after one search.
+static BOOL FlycutTextClippingMatches(FlycutClipping *clipping, NSString *contents, NSString *search,
+                                      NSArray *words, BOOL alsoText)
+{
+    if (words == nil)
+        return [contents rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound;
+    if ([words count] > 0 && [contents rangeOfString:words[0] options:NSCaseInsensitiveSearch].location == NSNotFound)
+        return NO;
+    if (alsoText && [contents rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+        return YES;
+    return [[clipping searchableContents] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 -(NSArray *) previousDisplayStrings:(int)howMany
 {
     return [self previousDisplayStrings:howMany containing:nil];
@@ -438,7 +483,9 @@
     FlycutClipping *aClipping;
 
     if (nil != search && search.length > 0) {
-        subArray = [jcList copy];
+        NSArray *words = FlycutSearchWords(search);
+        BOOL alsoText = FlycutSearchCanMatchDroppedWhitespace(search);
+        subArray = [[jcList copy] autorelease];
         enumerator = [subArray objectEnumerator];
         int index = 0;
         while ( aClipping = [enumerator nextObject] ) {
@@ -450,7 +497,7 @@
                 if ([[aClipping displayString] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
                     matches = YES;
             } else {
-                if ([[self clippingContentsAtPosition:index] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+                if (FlycutTextClippingMatches(aClipping, [self clippingContentsAtPosition:index], search, words, alsoText))
                     matches = YES;
             }
             if (matches) {
@@ -486,7 +533,9 @@
     FlycutClipping *aClipping;
 
     if (nil != search && search.length > 0) {
-        subArray = [jcList copy];
+        NSArray *words = FlycutSearchWords(search);
+        BOOL alsoText = FlycutSearchCanMatchDroppedWhitespace(search);
+        subArray = [[jcList copy] autorelease];
         enumerator = [subArray objectEnumerator];
         int index = 0;
         while ( aClipping = [enumerator nextObject] ) {
@@ -498,7 +547,7 @@
                 if ([[aClipping displayString] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
                     matches = YES;
             } else {
-                if ([[self clippingContentsAtPosition:index] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+                if (FlycutTextClippingMatches(aClipping, [self clippingContentsAtPosition:index], search, words, alsoText))
                     matches = YES;
             }
             if (matches) {
