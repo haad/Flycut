@@ -64,7 +64,17 @@
 // the press may have caused itself (key focus lost, another application active, a press
 // the global monitor saw in the menu bar) and no other press answered that close. The
 // caller opens the list on NO. Each close answers one press at most.
-- (BOOL)closeForStatusItemPressAt:(NSTimeInterval)pressTime;
+// With displays of their own Spaces every menu bar shows the status item. A press on it
+// on another display than the one the list is (or was just) open on moves the list there
+// instead: the answer is NO, and *pressPoint is a point on the display pressed, the press
+// the global monitor saw in that display's menu bar up to a quarter second earlier or,
+// without one, the middle of the status item, whose window is there already. Otherwise
+// *pressPoint is NaN, NaN. A list that opened below a press on a display the status item
+// had not reached closes on a press in that display's menu bar, as on its icon.
+- (BOOL)closeForStatusItemPressAt:(NSTimeInterval)pressTime pressPoint:(NSPoint *)pressPoint;
+// The screen a point in screen coordinates lies on, its top edge included (the topmost
+// row of a menu bar); nil for none.
++ (NSScreen *)screenContainingPoint:(NSPoint)point;
 // Shows the list below anchorRect (screen coordinates of the status item) without
 // activating Flycut, and makes it key so typing goes to its search field.
 - (void)openBelowRect:(NSRect)anchorRect onScreen:(NSScreen *)screen;

@@ -48,6 +48,9 @@ static const CGFloat FlycutRestoreArrowGap = 4.0;
 // The status item's button action that comes this soon after the mouse-down monitor
 // answered a press is that press again (seconds).
 static const NSTimeInterval kStatusItemSamePressInterval = 0.5;
+// How long the list waits for the status item to reach the display of a press in that
+// display's menu bar before it opens below the press there (seconds).
+static const NSTimeInterval kStatusItemMoveWait = 0.25;
 
 // What VoiceOver says about both hotkey fields (ShortcutRecorder has no
 // accessibility support of its own).
@@ -444,6 +447,9 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 -(NSEvent *)handleStatusItemMouseDown:(NSEvent *)event;
 -(void)handleStatusItemEvent:(NSEvent *)event;
 -(void)showStatusItemMenu;
+-(BOOL)waitForStatusItemOnDisplayOfPress:(NSPoint)pressPoint;
+-(BOOL)stopWaitingForStatusItem;
+-(BOOL)statusItemIsOnDisplayOfPoint:(NSPoint)point;
 -(void)updateMenuBarIcon;
 -(void)updateClipboardTrackingMenuItem;
 -(void)setClipboardTrackingPaused:(BOOL)paused;
@@ -811,8 +817,15 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
     NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
     if (now - statusItemMouseDownHandledAt < kStatusItemSamePressInterval)
         return;
-    // A press that closed the list on its way here (key focus, the menu bar) leaves it closed.
-    if ([listController closeForStatusItemPressAt:now])
+    // A press while the list waits to open on another display leaves it closed, as a second click.
+    if ([self stopWaitingForStatusItem])
+        return;
+    // A press that closed the list on its way here (key focus, the menu bar) leaves it closed;
+    // one on the status item in another display's menu bar opens it there.
+    NSPoint pressPoint = NSMakePoint(NAN, NAN);
+    if ([listController closeForStatusItemPressAt:now pressPoint:&pressPoint])
+        return;
+    if ([self waitForStatusItemOnDisplayOfPress:pressPoint])
         return;
     [self showStatusItemMenu];
 }
@@ -850,9 +863,18 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
     // The press may have closed the list before it got here: on macOS 27 the menu bar
     // (MenuBarAgent) hands the press to Flycut about 50 ms after the list closed (system
     // log of build 9's sight test), and the panel may lose key focus to it. Such a close within a moment of the press is
-    // this press's; it must not open the list again (-closeForStatusItemPressAt:).
+    // this press's; it must not open the list again (-closeForStatusItemPressAt:pressPoint:),
+    // unless the press was on the status item in another display's menu bar: then it opens
+    // the list there, as a menu would. A press while the list waits for that leaves it closed.
+    if ([self stopWaitingForStatusItem]) {
+        if (isMouseDown)
+            statusItemMouseDownHandledAt = [[NSProcessInfo processInfo] systemUptime];
+        return;
+    }
     NSTimeInterval pressTime = isMouseDown ? [event timestamp] : [[NSProcessInfo processInfo] systemUptime];
-    if ([listController closeForStatusItemPressAt:pressTime]) {
+    NSPoint pressPoint = NSMakePoint(NAN, NAN);
+    if ([listController closeForStatusItemPressAt:pressTime pressPoint:&pressPoint] ||
+        [self waitForStatusItemOnDisplayOfPress:pressPoint]) {
         if (isMouseDown)
             statusItemMouseDownHandledAt = [[NSProcessInfo processInfo] systemUptime];
         return;
@@ -887,7 +909,82 @@ static const CGFloat FlycutSliderEndLabelGap = 2.0;
     [listController setVisibleRows:[[NSUserDefaults standardUserDefaults] integerForKey:@"displayNum"]];
     NSStatusBarButton *button = [statusItem button];
     NSRect anchor = [[button window] convertRectToScreen:[button convertRect:[button bounds] toView:nil]];
-    [listController openBelowRect:anchor onScreen:[[button window] screen]];
+    NSScreen *screen = [[button window] screen];
+    // A press in another display's menu bar that the status item did not follow in time
+    // (-openListBelowMovePress): below the press, as wide as the status item, right below
+    // that display's menu bar (it may be lower than the status item is high: a display with
+    // a notch has a taller one). A menu bar that hides itself leaves the visible frame whole
+    // and covers the display's top while shown: then as far below the top as the item is high.
+    if (listOpensBelowPress && ![self statusItemIsOnDisplayOfPoint:listMovePressPoint]) {
+        screen = [FlycutListController screenContainingPoint:listMovePressPoint];
+        NSRect frame = [screen frame];
+        CGFloat menuBarBottom = NSMaxY([screen visibleFrame]) < NSMaxY(frame) ? NSMaxY([screen visibleFrame])
+                                                                              : NSMaxY(frame) - NSHeight(anchor);
+        anchor = NSMakeRect(listMovePressPoint.x - NSWidth(anchor) / 2, menuBarBottom, NSWidth(anchor),
+                            NSMaxY(frame) - menuBarBottom);
+    }
+    [listController openBelowRect:anchor onScreen:screen];
+}
+
+// The status item's button is on the display of a point (or the point is on none).
+-(BOOL)statusItemIsOnDisplayOfPoint:(NSPoint)point
+{
+    NSScreen *pressed = [FlycutListController screenContainingPoint:point];
+    NSStatusBarButton *button = [statusItem button];
+    NSRect frame = [[button window] convertRectToScreen:[button convertRect:[button bounds] toView:nil]];
+    NSScreen *item = [FlycutListController screenContainingPoint:NSMakePoint(NSMidX(frame), NSMidY(frame))];
+    return pressed == nil || (item != nil && NSEqualRects([item frame], [pressed frame]));
+}
+
+// A press that moves the list to another display (-closeForStatusItemPressAt:pressPoint:)
+// opens it below the status item there. AppKit moves the status item's window into the
+// menu bar that was pressed, but the window may still sit in the other one when the press
+// arrives: then the list waits until the window got there (it moves), at most
+// kStatusItemMoveWait, and opens below the press on that display otherwise. Returns YES
+// while it waits.
+-(BOOL)waitForStatusItemOnDisplayOfPress:(NSPoint)pressPoint
+{
+    if (isnan(pressPoint.x) || [self statusItemIsOnDisplayOfPoint:pressPoint])
+        return NO;
+    listWaitsForStatusItem = YES;
+    listMovePressPoint = pressPoint;
+    NSWindow *window = [[statusItem button] window];
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(statusItemWindowDidMove:) name:NSWindowDidMoveNotification object:window];
+    [center addObserver:self selector:@selector(statusItemWindowDidMove:) name:NSWindowDidChangeScreenNotification object:window];
+    [self performSelector:@selector(openListBelowMovePress) withObject:nil afterDelay:kStatusItemMoveWait];
+    return YES;
+}
+
+// Ends the wait without opening the list; YES if the list was waiting.
+-(BOOL)stopWaitingForStatusItem
+{
+    if (!listWaitsForStatusItem)
+        return NO;
+    listWaitsForStatusItem = NO;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self name:NSWindowDidMoveNotification object:nil];
+    [center removeObserver:self name:NSWindowDidChangeScreenNotification object:nil];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(openListBelowMovePress) object:nil];
+    return YES;
+}
+
+-(void)statusItemWindowDidMove:(NSNotification *)notification
+{
+    (void)notification;
+    if (listWaitsForStatusItem && [self statusItemIsOnDisplayOfPoint:listMovePressPoint]) {
+        [self stopWaitingForStatusItem];
+        [self showStatusItemMenu];
+    }
+}
+
+-(void)openListBelowMovePress
+{
+    if (![self stopWaitingForStatusItem])
+        return;
+    listOpensBelowPress = YES;
+    [self showStatusItemMenu];
+    listOpensBelowPress = NO;
 }
 
 -(void)updateMenuBarIcon

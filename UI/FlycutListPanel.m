@@ -50,6 +50,11 @@ static const CGFloat kListScreenMargin = 8;
 // open again 62 ms after the close; that the list's global monitor closed it at the press
 // is inferred). Real presses that are not the same are further apart.
 static const NSTimeInterval kListSamePressInterval = 0.5;
+// A press in another display's menu bar moves the list only if the status item gets a press
+// this soon after it (seconds): the menu bar hands a press on the icon there to the status
+// item about 50 ms after the list closed, and the list waits as long for the status item's
+// window at most (AppController's kStatusItemMoveWait). A later press is the second click.
+static const NSTimeInterval kListMovePressInterval = 0.25;
 
 static NSString *const FlycutListAddToFavorites = @"Add to Favorites";
 static NSString *const FlycutListRemoveFromFavorites = @"Remove from Favorites";
@@ -262,7 +267,9 @@ static void FlycutListDrawHighlight(NSRect rect)
 									 action:@selector(starButtonClicked:) target:target] retain];
 		trashButton = [[self iconButtonWithFrame:NSMakeRect(NSWidth(frame) - kListTrashRightInset - kListIconColumn, 0, kListIconColumn, height)
 										  action:@selector(trashButtonClicked:) target:target] retain];
-		[trashButton setImage:FlycutListSymbol(@"trash", [[NSFont menuFontOfSize:0] pointSize] - 1, FlycutListDelete)];
+		// The menu font's size, as the star: on a screen of backing scale 1 the symbol one
+		// point smaller rasterises to a block 8 px wide whose inner strokes run together.
+		[trashButton setImage:FlycutListSymbol(@"trash", [[NSFont menuFontOfSize:0] pointSize], FlycutListDelete)];
 		[trashButton setAccessibilityLabel:FlycutListDelete];
 		[trashButton setToolTip:@"Delete (\u2318\u232B)"];
 		titleField = [[NSTextField labelWithString:@""] retain];
@@ -675,6 +682,11 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 	BOOL offscreen;
 	NSTimeInterval closedAt;     // seconds since startup, -1 before the first close
 	BOOL closeAnswered;          // no press on the status item may take the last close as its own
+	BOOL closeMovesList;         // the last close was a press in another display's menu bar ...
+	NSPoint closePressPoint;     // ... here: a press on the status item there moves the list
+	BOOL closeInListMenuBar;     // the last close was a press in the menu bar of the list's display
+	                            // while the status item was on another one (opened below a press)
+	NSRect listScreenFrame;      // the display the list is (or was last) open on; empty offscreen
 	id globalMouseMonitor;
 	CGFloat listHeightMaximum;   // room below the status item, for this opening
 	CGFloat openedListHeight;    // the list's height without a search ("Display in menu" rows)
@@ -731,18 +743,63 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 - (NSSearchField *)searchField { return searchField; }
 - (NSTableView *)tableView { return tableView; }
 - (BOOL)isOpen { return open; }
-- (BOOL)closeForStatusItemPressAt:(NSTimeInterval)pressTime
+- (BOOL)closeForStatusItemPressAt:(NSTimeInterval)pressTime pressPoint:(NSPoint *)pressPoint
 {
+	NSPoint moveTo = NSMakePoint(NAN, NAN);
+	BOOL closes;
 	if ( open )
 	{
+		// The second click, unless AppKit moved the status item to another display for
+		// this press.
+		closes = ![self statusItemIsOnAnotherDisplay:&moveTo];
 		[self close];
-		return YES;
 	}
-	if ( closeAnswered || closedAt < 0 || fabs(pressTime - closedAt) >= kListSamePressInterval )
+	else if ( closeAnswered || closedAt < 0 || fabs(pressTime - closedAt) >= kListSamePressInterval )
+		closes = NO;
+	else
+	{
+		// The press closed the list itself before it got here: it is the second click,
+		// unless it was a press in another display's menu bar a moment ago or the status
+		// item is on another display now. A press in the menu bar of the list's display
+		// closes a list that opened below a press there, also while the status item's
+		// window is still on another display.
+		closeAnswered = YES;
+		BOOL moves = closeMovesList && fabs(pressTime - closedAt) < kListMovePressInterval;
+		if ( moves )
+			moveTo = closePressPoint;
+		closes = !moves && (closeInListMenuBar || ![self statusItemIsOnAnotherDisplay:&moveTo]);
+	}
+	if ( pressPoint != NULL )
+		*pressPoint = moveTo;
+	return closes;
+}
+
+// The status item's window is on another display than the list's (open or last open):
+// *point gets the middle of the status item.
+- (BOOL)statusItemIsOnAnotherDisplay:(NSPoint *)point
+{
+	if ( NSIsEmptyRect(listScreenFrame) || ![delegate respondsToSelector:@selector(statusItemFrameForListController:)] )
 		return NO;
-	// The press closed the list itself before it got here: it is the second click.
-	closeAnswered = YES;
+	NSRect item = [delegate statusItemFrameForListController:self];
+	NSPoint middle = NSMakePoint(NSMidX(item), NSMidY(item));
+	NSScreen *screen = NSIsEmptyRect(item) ? nil : [FlycutListController screenContainingPoint:middle];
+	if ( screen == nil || NSEqualRects([screen frame], listScreenFrame) )
+		return NO;
+	*point = middle;
 	return YES;
+}
+
++ (NSScreen *)screenContainingPoint:(NSPoint)point
+{
+	// Screen y grows upwards: a display's topmost row reaches its frame's top edge, and its
+	// bottom edge is the top edge of a display below it.
+	for ( NSScreen *screen in [NSScreen screens] )
+	{
+		NSRect frame = [screen frame];
+		if ( point.x >= NSMinX(frame) && point.x < NSMaxX(frame) && point.y > NSMinY(frame) && point.y <= NSMaxY(frame) )
+			return screen;
+	}
+	return nil;
 }
 - (NSInteger)highlightedRow { return highlightedRow; }
 - (NSMenuItem *)highlightedCommand
@@ -1010,6 +1067,7 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 	if ( open )
 		return;
 	offscreen = YES;
+	listScreenFrame = NSZeroRect;
 	[self prepareWithMaximumListHeight:maximumListHeight];
 	[panel setFrameOrigin:NSMakePoint(-30000, -30000)];
 }
@@ -1039,7 +1097,9 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 		return;
 	offscreen = NO;
 	[self buildIfNeeded];
-	NSRect visible = [(screen ?: [NSScreen mainScreen]) visibleFrame];
+	NSScreen *target = screen ?: [NSScreen mainScreen];
+	NSRect visible = [target visibleFrame];
+	listScreenFrame = [target frame];
 	CGFloat chrome = kListPadding + kListSearchHeight + kListSeparatorHeight + [self commandsHeight] + kListPadding;
 	[self prepareWithMaximumListHeight:[FlycutListController maximumListHeightBelowRect:anchorRect visibleFrame:visible chromeHeight:chrome]];
 	[panel setFrameOrigin:[FlycutListController panelOriginForSize:[panel frame].size belowRect:anchorRect visibleFrame:visible]];
@@ -1059,6 +1119,10 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 // Flycut a moment later. That press is the second click and closes the list when it
 // arrives, so the monitor leaves it alone. Any other press closes the list; one elsewhere
 // in the menu bar may still be handed to the status item, so it may answer this close.
+// With displays of their own Spaces every menu bar shows the status item, but its window
+// sits in one of them: a press in the menu bar of another display than the list's may be
+// one on the icon there, which moves the list to that display once the press reaches the
+// status item (-closeForStatusItemPressAt:pressPoint:).
 - (void)mouseDownElsewhere:(NSEvent *)event
 {
 	NSPoint point = [event window] != nil ? [[event window] convertPointToScreen:[event locationInWindow]] : [event locationInWindow];
@@ -1069,9 +1133,32 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 		return;
 	if ( !open )
 		return;
+	NSScreen *screen = [FlycutListController screenContainingPoint:point];
+	BOOL otherDisplay = screen != nil && !NSIsEmptyRect(listScreenFrame) && !NSEqualRects([screen frame], listScreenFrame);
 	[self close];
-	if ( !NSIsEmptyRect(item) && point.y >= NSMinY(item) )
-		closeAnswered = NO;
+	if ( otherDisplay )
+	{
+		// That display's menu bar: above its visible frame, or no further below the display's
+		// top than the status item reaches below the top of its own (a menu bar that hides
+		// itself leaves the visible frame whole).
+		if ( point.y >= MIN(NSMaxY([screen visibleFrame]), NSMaxY([screen frame]) - NSHeight(item)) )
+		{
+			closeAnswered = NO;
+			closeMovesList = YES;
+			closePressPoint = point;
+		}
+	}
+	else
+	{
+		// The list's own display. After an opening below a press, the icon in this menu bar
+		// is the one the list opened below while the status item's window is still on another
+		// display: a press in this menu bar is the second click (same band as above).
+		NSPoint itemMiddle;
+		closeInListMenuBar = screen != nil && [self statusItemIsOnAnotherDisplay:&itemMiddle] &&
+			point.y >= MIN(NSMaxY([screen visibleFrame]), NSMaxY([screen frame]) - NSHeight(item));
+		if ( closeInListMenuBar || (!NSIsEmptyRect(item) && point.y >= NSMinY(item)) )
+			closeAnswered = NO;
+	}
 }
 
 - (void)close
@@ -1079,10 +1166,12 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 	if ( !open )
 		return;
 	open = NO;
-	// The same clock as event time stamps (-closeForStatusItemPressAt:). A close by the
-	// list itself or by its owner answers no press on the status item.
+	// The same clock as event time stamps (-closeForStatusItemPressAt:pressPoint:). A close
+	// by the list itself or by its owner answers no press on the status item.
 	closedAt = [[NSProcessInfo processInfo] systemUptime];
 	closeAnswered = YES;
+	closeMovesList = NO;
+	closeInListMenuBar = NO;
 	[[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
 	[[NSNotificationCenter defaultCenter] removeObserver:self name:NSMenuDidChangeItemNotification object:nil];
 	if ( globalMouseMonitor != nil )
@@ -1101,7 +1190,7 @@ static NSString *FlycutListShortcutString(NSMenuItem *item)
 
 // Another application became active or the Space changed, or the panel lost key focus:
 // the cause may be the press on the status item that is still on its way to Flycut, so
-// that press may answer this close (-closeForStatusItemPressAt:).
+// that press may answer this close (-closeForStatusItemPressAt:pressPoint:).
 - (void)closeLeavingItToAPress
 {
 	if ( !open )

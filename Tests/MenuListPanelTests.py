@@ -94,6 +94,34 @@ class MenuListPanelTests(unittest.TestCase):
                    "classic scroll bars: the trash stays 9 pt inside the narrower list, the star keeps its column")
         self.assertNotIn("kListIconGap", PANEL.read_text())
 
+    # On a screen of backing scale 1 the trash one point below the menu font (12 pt)
+    # rasterised to a block 8 px wide whose inner strokes ran together, so it looked
+    # squashed. At the star's size, the menu font's 13 pt, its ink is 10 px wide with two
+    # separate inner strokes (the outermost ink columns are not counted as strokes), in
+    # light and dark, also with Increase Contrast.
+    def test_trash_is_drawn_crisp_on_a_screen_of_backing_scale_1(self) -> None:
+        self.check("pixels at 1x: the highlighted row's trash is drawn crisp, its ink 10 px or wider with two separate "
+                   "inner strokes, light and dark, also with Increase Contrast")
+
+    # The walls are no strokes: a can with one inner stroke has three runs in its profile.
+    def test_trash_check_counts_only_the_inner_strokes(self) -> None:
+        self.check("the 1x check counts only the inner strokes: a can with one inner stroke between its walls "
+                   "does not pass")
+
+    def test_trash_has_the_size_of_the_star(self) -> None:
+        self.check("the trash's symbol has the star's size, weight and scale (the menu font's size)")
+
+    # At 2x the 13 pt glyph ends 0.5 pt further right than the 12 pt one did (14 pt before
+    # the edge instead of 14.5); the title keeps its end.
+    def test_trash_place_at_backing_scale_2(self) -> None:
+        self.check("pixels at 2x: the trash's glyph ends 14 pt before the list's edge, also beside a classic scroll bar; "
+                   "the title ends 4 pt before the trash")
+
+    # A clipping's preview shows all of its lines, each line break one space and empty
+    # lines left out, so clippings that start with the same greeting differ.
+    def test_a_row_shows_all_lines_of_its_clipping_joined_by_spaces(self) -> None:
+        self.check("a clipping of several lines shows them joined by spaces in its row, also to VoiceOver")
+
     # Sight test of the v4 renders: the stars and the search field's magnifier centred
     # between the native checkmark column's lines. Measured on the drawn ink, not on frames.
     def test_stars_are_centred_in_the_checkmark_column_in_pixels(self) -> None:
