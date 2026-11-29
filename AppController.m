@@ -1539,6 +1539,11 @@ static BOOL FlycutKeyComboIsRegistered(KeyCombo current, NSString *key)
         position = [mapping[position] intValue];
     }
 
+    [self pasteStackIndexAndUpdate:position];
+}
+
+// Put the clipping at the given clipping-store index (not a menu row) on the pasteboard.
+- (void)pasteStackIndexAndUpdate:(int) position {
     FlycutClipping *clipping = [flycutOperator clippingAtIndex:position];
     if (clipping && [clipping isImageClipping]) {
         [self addImageClipToPasteboard:clipping];
@@ -2253,6 +2258,9 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
 		[jcMenu setMenuChangedMessagesEnabled:NO];
 
 		NSArray *returnedDisplayStrings = [flycutOperator previousDisplayStrings:[[NSUserDefaults standardUserDefaults] integerForKey:@"displayNum"] containing:search];
+		// Stack indexes for each displayed clip, newest-first like returnedDisplayStrings.
+		// Stored on each menu item so a click doesn't depend on the item's position in the menu.
+		NSArray *stackIndexes = [flycutOperator previousIndexes:[[NSUserDefaults standardUserDefaults] integerForKey:@"displayNum"] containing:search];
 
 		NSArray *menuItems = [[[jcMenu itemArray] reverseObjectEnumerator] allObjects];
 
@@ -2280,6 +2288,9 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
                 [imgIcon setSize:NSMakeSize(16, 16)];
                 [item setImage:imgIcon];
             }
+            // clipStrings is oldest-first and each item is inserted at the top, so item i ends up at display row (newItems - 1 - i).
+            int displayRow = newItems - 1 - i;
+            [item setTag:( displayRow < (int)[stackIndexes count] ) ? [[stackIndexes objectAtIndex:displayRow] intValue] : displayRow];
             [jcMenu insertItem:item atIndex:0];
             [item release];
         }
@@ -2288,8 +2299,10 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
 
 -(IBAction)processMenuClippingSelection:(id)sender
 {
-	int index=[[sender menu] indexOfItem:sender];
-	[self pasteIndexAndUpdate:index];
+	// Use the stack index stored on the item when the menu was built. Looking up the item's
+	// position with [[sender menu] indexOfItem:sender] returns 0 (the newest clip) whenever the
+	// item is no longer in the menu, e.g. after a rebuild, which pasted the wrong clip.
+	[self pasteStackIndexAndUpdate:(int)[sender tag]];
 
 	if ( [[NSUserDefaults standardUserDefaults] boolForKey:@"menuSelectionPastes"] ) {
 		[self performSelector:@selector(hideApp) withObject:nil];
