@@ -29,6 +29,7 @@
 #import "FlycutHotkeyDefaults.h"
 #import "FlycutPlainPaste.h"
 #import "FlycutMenuShortcuts.h"
+#import "FlycutFocusedText.h"
 #import "FlycutListPanel.h"
 #import <Carbon/Carbon.h>
 
@@ -353,7 +354,6 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 	BOOL _previousGenerationWasSeen;
 	NSInteger _previousGeneration;
 	BOOL _commandVSent;
-	NSTimeInterval _modifierReleaseDeadline;
 	id _plainTextProvider;
 }
 @property(nonatomic, readonly, retain) NSRunningApplication *targetApplication;
@@ -382,8 +382,6 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 @property(nonatomic, assign) BOOL previousGenerationWasSeen;
 // Command-V has gone to the target: from now on a read of the plain text is the paste.
 @property(nonatomic, assign) BOOL commandVSent;
-// Until when (system uptime) Command-V waits for the hotkey's modifier keys to go up.
-@property(nonatomic, assign) NSTimeInterval modifierReleaseDeadline;
 // Offers the plain text lazily, so Flycut learns when the target app reads it.
 @property(nonatomic, retain) id plainTextProvider;
 - (id)initWithApplication:(NSRunningApplication *)application
@@ -409,7 +407,6 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 @synthesize previousGeneration = _previousGeneration;
 @synthesize previousGenerationWasSeen = _previousGenerationWasSeen;
 @synthesize commandVSent = _commandVSent;
-@synthesize modifierReleaseDeadline = _modifierReleaseDeadline;
 @synthesize plainTextProvider = _plainTextProvider;
 
 - (id)initWithApplication:(NSRunningApplication *)application
@@ -510,16 +507,21 @@ static const NSTimeInterval kClipboardCatchUpWait = 0.2;
 - (void)completePasteInRememberedApplication:(FCPasteTransaction *)transaction;
 - (void)postPasteAndClearRememberedApplication:(FCPasteTransaction *)transaction;
 - (BOOL)placePlainTextForTransaction:(FCPasteTransaction *)transaction;
-- (void)pastePlainTextWhenModifiersAreReleased:(FCPasteTransaction *)transaction;
 - (void)restoreClipboardAfterPlainTextPaste:(FCPasteTransaction *)transaction;
 - (void)finishPlainTextPaste:(FCPasteTransaction *)transaction;
-- (NSEventModifierFlags)liveModifierFlags;
 - (BOOL)plainPasteHotkeyYieldsToFrontmostApplication:(KeyCombo)plain;
 - (void)watchFrontmostApplicationMenus;
 - (void)frontmostApplicationDidChange:(NSRunningApplication *)application;
 - (void)readFrontmostApplicationMenus;
-- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid;
-- (void)menuShortcutScan:(NSDictionary *)scan finishedForKey:(NSString *)key bundle:(NSString *)bundle;
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid until:(BOOL (^)(void))stopped;
+- (void)menuShortcutScan:(NSDictionary *)scan finishedForKey:(NSString *)key bundle:(NSString *)bundle
+                generation:(NSUInteger)generation;
+- (void)readFrontmostApplicationMenusAgain:(NSNumber *)generation;
+- (void)followFrontmostFocus:(BOOL)wanted;
+- (void)stopFollowingFocus;
+- (void)readFrontmostFocus;
+- (void)frontmostFocusTakesText:(BOOL)takesText generation:(NSUInteger)generation;
+- (void)plainPasteClipboardMayHaveChanged:(NSInteger)generation;
 - (void)cancelPendingPasteCompletion;
 - (NSArray *)snapshotPasteboardItems;
 - (void)restorePasteboardForCancelledTransaction:(FCPasteTransaction *)transaction;
@@ -3574,9 +3576,6 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 								 selector:@selector(postPasteAndClearRememberedApplication:)
 								   object:transaction];
 		[NSObject cancelPreviousPerformRequestsWithTarget:self
-								 selector:@selector(pastePlainTextWhenModifiersAreReleased:)
-								   object:transaction];
-		[NSObject cancelPreviousPerformRequestsWithTarget:self
 								 selector:@selector(finishPlainTextPaste:)
 								   object:transaction];
 	}
@@ -3926,6 +3925,10 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 
 -(void)pollPB:(NSTimer *)timer
 {
+    NSInteger pasteboardGeneration = [jcPasteboard changeCount];
+    // The plain-text hotkey follows the clipboard's kind, also while capture is paused or a
+    // list is open (-plainPasteClipboardMayHaveChanged:).
+    [self plainPasteClipboardMayHaveChanged:pasteboardGeneration];
     // Do not capture new clippings while the user is picking one from the menu or the
     // search window. Because this timer runs in NSRunLoopCommonModes it fires during menu
     // tracking, and inserting a new clipping at the top of the store would make every row
@@ -3937,7 +3940,6 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
     if ( isMenuOpen || isSearchWindowDisplayed )
         return;
 
-    NSInteger pasteboardGeneration = [jcPasteboard changeCount];
     if ( [pbCount integerValue] == pasteboardGeneration || [flycutOperator storeDisabled] )
         return;
 
@@ -4540,10 +4542,6 @@ static NSEvent *FlycutPreferencesCloseKey(NSWindow *preferences, NSEvent *event)
 
 #pragma mark - Paste as plain text
 
-// Command-V goes out once the hotkey's keys are up; an app that reads the live modifier
-// state would otherwise see Shift or Option with it. Checked this often, for this long.
-static const NSTimeInterval kPlainPasteModifierCheckInterval = 0.02;
-static const NSTimeInterval kPlainPasteModifierWaitLimit = 3.0;
 // The clipboard goes back this long after the target app read the plain text, or this
 // long after Command-V when no read comes (the app had nothing to paste into, or another
 // tool read the text first, so the app's read went unseen).
@@ -4554,6 +4552,7 @@ static const NSTimeInterval kPlainPasteReadTimeout = 3.0;
 // in front. Its plain text takes the clipboard's place for the paste, offered lazily and
 // marked transient, and the clipboard goes back afterwards; plain text alone is pasted as
 // it is. Flycut's bezel, search window and list own a selection of their own while open.
+// The paste goes out at once, while the hotkey's keys are still held.
 - (void)hitPlainPasteHotKey:(SGHotKey *)hotKey
 {
 	(void)hotKey;
@@ -4588,8 +4587,10 @@ static const NSTimeInterval kPlainPasteReadTimeout = 3.0;
 			ready = [self placePlainTextForTransaction:transaction];
 	}
 	if ( ready ) {
-		[transaction setModifierReleaseDeadline:[[NSProcessInfo processInfo] systemUptime] + kPlainPasteModifierWaitLimit];
-		[self pastePlainTextWhenModifiersAreReleased:transaction];
+		// The paste transaction's own path: the target must still be in front, the clipboard
+		// still Flycut's, Accessibility granted; Command-V carries Command as its only
+		// modifier (-postCommandVToProcessIdentifier:), whatever keys are held.
+		[self completePasteInRememberedApplication:transaction];
 	} else {
 		// No app to paste into (Flycut itself is in front), or the clipboard changed or
 		// could not be read while it was replaced.
@@ -4664,33 +4665,6 @@ static const NSTimeInterval kPlainPasteReadTimeout = 3.0;
 	return [jcPasteboard writeObjects:@[item]] && [jcPasteboard changeCount] == declaredCount;
 }
 
-// The live state of the modifier keys, as -handleStatusItemEvent: reads it (Cocoa's
-// modifier flags use the same bits as CGEventFlags).
-- (NSEventModifierFlags)liveModifierFlags
-{
-	return (NSEventModifierFlags)CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-}
-
-- (void)pastePlainTextWhenModifiersAreReleased:(FCPasteTransaction *)transaction
-{
-	if ( ![self pasteTransactionIsCurrent:transaction] )
-		return;
-	if ( [self liveModifierFlags] & FlycutHotkeyModifierMask ) {
-		if ( [[NSProcessInfo processInfo] systemUptime] >= [transaction modifierReleaseDeadline] ) {
-			NSLog(@"Paste as plain text cancelled: the hotkey's modifier keys stayed down");
-			NSBeep();
-			[self clearPasteTransactionIfCurrent:transaction];
-			return;
-		}
-		[self performSelector:@selector(pastePlainTextWhenModifiersAreReleased:) withObject:transaction
-				   afterDelay:kPlainPasteModifierCheckInterval];
-		return;
-	}
-	// The paste transaction's own path: the target must still be in front, the clipboard
-	// still Flycut's, Accessibility granted (-postCommandVToProcessIdentifier:).
-	[self completePasteInRememberedApplication:transaction];
-}
-
 - (void)restoreClipboardAfterPlainTextPaste:(FCPasteTransaction *)transaction
 {
 	if ( [transaction previousPasteboardItems] == nil ) {
@@ -4728,6 +4702,15 @@ static const NSTimeInterval kFlycutMenuScanBudget = 0.5;
 static const NSUInteger kFlycutMenuScanElementLimit = 4000;
 // How many apps' key equivalents are kept; past that, the list starts over.
 static const NSUInteger kFlycutMenuShortcutCacheLimit = 64;
+// An app can be too busy to answer right after it came forward (one that has just started), and
+// each request waits FlycutMenuScanMessagingTimeout at most. So a read that found no command and
+// in which a request ran into that timeout (failed, or cut short) is begun again while the app
+// stays in front, unless a complete read of the same process is known: at most four more times
+// per activation, 0.25, 0.5, 1 and 2 s after the read before. A read the app answered in time
+// would come out the same: an app without a menu bar, menus cut short by the element limit or
+// by the time budget without a late answer.
+static const NSUInteger kFlycutMenuScanRereads = 4;
+static const NSTimeInterval kFlycutMenuScanRereadDelay = 0.25;
 
 // One running app: its process, bundle and version (a new version is a new process anyway,
 // but a process number can come back).
@@ -4762,6 +4745,9 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	if ( menuScanQueue == NULL ) {
 		menuScanQueue = dispatch_queue_create("com.Flycut.menuShortcutScan",
 			dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+		// A queue of its own for the focus reads, so that a menu read never delays one.
+		focusReadQueue = dispatch_queue_create("com.Flycut.focusRead",
+			dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 		menuShortcutCache = [[NSMutableDictionary alloc] init];
 		NSNotificationCenter *center = [self workspaceNotificationCenter];
 		[center addObserver:self selector:@selector(frontmostApplicationActivated:)
@@ -4786,6 +4772,11 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	for ( NSString *key in [menuShortcutCache allKeys] )
 		if ( [key hasPrefix:process] )
 			[menuShortcutCache removeObjectForKey:key];
+	if ( focusWatchProcess > 0 && [application processIdentifier] == focusWatchProcess )
+		[self stopFollowingFocus];
+	// The app in front quit: what is still to be read of it is dropped, as at an activation.
+	if ( frontmostMenuApplication != nil && [application processIdentifier] == [frontmostMenuApplication processIdentifier] )
+		__atomic_add_fetch(&menuScanGeneration, 1, __ATOMIC_SEQ_CST);
 }
 
 // The hotkey's key is matched by what it types in the current keyboard layout
@@ -4810,10 +4801,13 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	[frontmostMenuApplication release];
 	frontmostMenuApplication = isFlycut ? nil : [application retain];
 	frontmostMenusRequested = NO;
+	frontmostMenuRereads = 0;
 	// Accessibility is asked here, at each activation, and not at each recorder change.
 	plainPasteAccessibilityTrusted = [self accessibilityIsTrusted];
 	// A read not begun yet for the app before is dropped (-readFrontmostApplicationMenus).
 	__atomic_add_fetch(&menuScanGeneration, 1, __ATOMIC_SEQ_CST);
+	// The registration also stops following the focus of the app before
+	// (-followFrontmostFocus:).
 	[self updatePlainPasteHotKeyRegistration];
 }
 
@@ -4833,31 +4827,42 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 			return;
 		NSDictionary *scan = nil;
 		@autoreleasepool {
-			scan = [[self scanMenuShortcutsOfProcess:pid] retain];
+			// Or while it runs, or the app quit: the read stops before its next request then, so
+			// that the next app's read need not wait for it.
+			scan = [[self scanMenuShortcutsOfProcess:pid until:^BOOL {
+				return __atomic_load_n(&menuScanGeneration, __ATOMIC_SEQ_CST) != generation;
+			}] retain];
+		}
+		// A read stopped that way tells nothing about the app: nothing of it is kept or logged.
+		if ( [[scan objectForKey:@"stopped"] boolValue] ) {
+			[scan release];
+			return;
 		}
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[self menuShortcutScan:scan finishedForKey:key bundle:bundle];
+			[self menuShortcutScan:scan finishedForKey:key bundle:bundle generation:generation];
 		});
 		[scan release];
 	});
 }
 
 // Runs on the menu scan queue. The application element is the process's; the attributes
-// asked for are the menu bar and, per element, FlycutMenuScanAttributes() only.
-- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid
+// asked for are the menu bar and, per element, FlycutMenuScanAttributes() only. The read stops
+// once stopped says so.
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid until:(BOOL (^)(void))stopped
 {
 	AXUIElementRef application = AXUIElementCreateApplication(pid);
 	if ( application == NULL )
 		return nil;
 	AXUIElementSetMessagingTimeout(application, FlycutMenuScanMessagingTimeout);
-	NSDictionary *scan = FlycutScanMenuShortcuts((id)application, ^NSArray *(id element, NSArray *attributes) {
-		return FlycutAXReadMenuValues(element, attributes);
-	}, kFlycutMenuScanBudget, kFlycutMenuScanElementLimit);
+	NSDictionary *scan = FlycutScanMenuShortcuts((id)application, ^NSArray *(id element, NSArray *attributes, BOOL *timedOut) {
+		return FlycutAXReadMenuValues(element, attributes, timedOut);
+	}, kFlycutMenuScanBudget, kFlycutMenuScanElementLimit, stopped);
 	CFRelease(application);
 	return scan;
 }
 
 - (void)menuShortcutScan:(NSDictionary *)scan finishedForKey:(NSString *)key bundle:(NSString *)bundle
+                generation:(NSUInteger)generation
 {
 	BOOL read = [[scan objectForKey:@"read"] boolValue];
 	BOOL complete = read && [[scan objectForKey:@"complete"] boolValue];
@@ -4875,17 +4880,43 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	BOOL front = [key isEqualToString:frontmostMenuShortcutKey];
 	if ( front )
 		[self updatePlainPasteHotKeyRegistration];
-	if ( !complete ) {
-		// The bundle identifier, time and size only: menus name windows and documents.
-		KeyCombo plain = FlycutKeyComboForDefaultsKey(FlycutPlainPasteHotkeyKey);
-		BOOL yields = FlycutMenuShortcutsContainHotkey([[menuShortcutCache objectForKey:key] objectForKey:@"shortcuts"], plain.code,
-			FlycutMenuCharacterForKeyCode(plain.code), plain.flags);
-		NSLog(@"Menu shortcut check for %@: %@ (%.0f ms, %lu menu elements)%@; %@", bundle,
-		      read ? @"cut short" : @"menus not read", [[scan objectForKey:@"seconds"] doubleValue] * 1000.0,
-		      (unsigned long)[[scan objectForKey:@"elements"] unsignedIntegerValue],
-		      keepsEarlier ? @", the last complete read stays" : @"",
-		      yields ? @"the app's own command gets the key" : @"Flycut keeps its hotkey");
+	// A read begun at this activation, or again since (kFlycutMenuScanRereads).
+	BOOL current = generation == __atomic_load_n(&menuScanGeneration, __ATOMIC_SEQ_CST);
+	// The bundle identifier, time and size only: menus name windows and documents.
+	if ( complete ) {
+		if ( current && frontmostMenuRereads > 0 )
+			NSLog(@"Menu shortcut check for %@: read in full on try %lu (%.0f ms, %lu menu elements)", bundle,
+			      (unsigned long)frontmostMenuRereads + 1, [[scan objectForKey:@"seconds"] doubleValue] * 1000.0,
+			      (unsigned long)[[scan objectForKey:@"elements"] unsignedIntegerValue]);
+		return;
 	}
+	KeyCombo plain = FlycutKeyComboForDefaultsKey(FlycutPlainPasteHotkeyKey);
+	BOOL yields = FlycutMenuShortcutsContainHotkey([[menuShortcutCache objectForKey:key] objectForKey:@"shortcuts"], plain.code,
+		FlycutMenuCharacterForKeyCode(plain.code), plain.flags);
+	BOOL again = current && [[scan objectForKey:@"timedOut"] boolValue] && !keepsEarlier && !yields &&
+		frontmostMenuRereads < kFlycutMenuScanRereads;
+	NSTimeInterval delay = kFlycutMenuScanRereadDelay * (double)(1u << frontmostMenuRereads);
+	NSLog(@"Menu shortcut check for %@: %@ (%.0f ms, %lu menu elements)%@; %@%@", bundle,
+	      read ? @"cut short" : @"menus not read", [[scan objectForKey:@"seconds"] doubleValue] * 1000.0,
+	      (unsigned long)[[scan objectForKey:@"elements"] unsignedIntegerValue],
+	      keepsEarlier ? @", the last complete read stays" : @"",
+	      yields ? @"the app's own command gets the key unless editable text has the focus or the clipboard holds plain text alone" :
+	               @"Flycut keeps its hotkey",
+	      again ? [NSString stringWithFormat:@"; next read in %.0f ms", delay * 1000.0] : @"");
+	if ( !again )
+		return;
+	frontmostMenuRereads++;
+	[self performSelector:@selector(readFrontmostApplicationMenusAgain:) withObject:@(generation) afterDelay:delay];
+}
+
+// The next read of the app in front, unless another app came forward since. Whether menus are
+// read at all stays with -updatePlainPasteHotKeyRegistration.
+- (void)readFrontmostApplicationMenusAgain:(NSNumber *)generation
+{
+	if ( [generation unsignedIntegerValue] != __atomic_load_n(&menuScanGeneration, __ATOMIC_SEQ_CST) )
+		return;
+	frontmostMenusRequested = NO;
+	[self updatePlainPasteHotKeyRegistration];
 }
 
 // Whether the app in front has a menu command on the plain-text hotkey's keys, from what
@@ -4899,11 +4930,172 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	return FlycutPlainPasteYieldsToApp(frontmostMenuShortcutKey == nil, shortcuts, plain.code, character, plain.flags);
 }
 
+#pragma mark - Plain-text hotkey and the focused element
+
+// While the app in front has its own menu command on the plain-text hotkey's keys, its
+// keyboard focus decides who gets them: editable text in focus takes Flycut's paste (the
+// Finder's field for a new file name, a document, a text field on a web page); anything else
+// keeps the app's command (the Finder's Paste Item Exactly in a file list), and so does a
+// password field (FlycutFocusedText.h). The focus moves inside an app without an activation,
+// so an AXObserver on that app reports each move, on the main run loop; each move costs one
+// read of what has the focus, on a serial queue of its own, so that a menu read under way never
+// delays it. Moves while a read is under way cost one more read, which sees the last of them.
+// There is no timer: a key press right after a move goes where the last read decided until
+// the new read is back (the notification's way to Flycut, then at most four requests to the
+// app, each waiting at most FlycutMenuScanMessagingTimeout).
+
+// The observer's callback, on the main run loop: its source is removed with the observer.
+static void FlycutFocusChanged(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon)
+{
+	(void)observer;
+	(void)element;
+	(void)notification;
+	[(AppController *)refcon readFrontmostFocus];
+}
+
+// Follows the focus of the app in front while wanted (its menus have the command and the
+// hotkey can be registered) and stops otherwise, from -updatePlainPasteHotKeyRegistration.
+// One attempt per activation: an app whose focus cannot be followed keeps its command, and
+// Flycut says so once, by bundle identifier and error.
+- (void)followFrontmostFocus:(BOOL)wanted
+{
+	pid_t pid = wanted && frontmostMenuApplication != nil ? [frontmostMenuApplication processIdentifier] : 0;
+	if ( pid == focusWatchProcess )
+		return;
+	[self stopFollowingFocus];
+	if ( pid <= 0 || focusReadQueue == NULL )
+		return;
+	focusWatchProcess = pid;
+	AXObserverRef observer = NULL;
+	AXUIElementRef application = NULL;
+	AXError error = AXObserverCreate(pid, FlycutFocusChanged, &observer);
+	if ( error == kAXErrorSuccess ) {
+		application = AXUIElementCreateApplication(pid);
+		// Adding a notification asks the app; a hung app holds Flycut up 0.1 s at most.
+		if ( application != NULL )
+			AXUIElementSetMessagingTimeout(application, FlycutMenuScanMessagingTimeout);
+		error = application == NULL ? kAXErrorFailure :
+			AXObserverAddNotification(observer, application, kAXFocusedUIElementChangedNotification, self);
+	}
+	if ( error != kAXErrorSuccess ) {
+		NSLog(@"Focus check for %@: the focus cannot be followed (AX error %d); the app's own command gets the key unless the clipboard holds plain text alone",
+		      [frontmostMenuApplication bundleIdentifier] ?: @"an app without bundle identifier", (int)error);
+		if ( application != NULL )
+			CFRelease(application);
+		if ( observer != NULL )
+			CFRelease(observer);
+		return;
+	}
+	// Another window of the app coming forward moves the focus too, and not every app reports
+	// that as a focus change; an app that does not report it is followed all the same.
+	AXObserverAddNotification(observer, application, kAXFocusedWindowChangedNotification, self);
+	CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), kCFRunLoopCommonModes);
+	focusObserver = observer;
+	focusApplication = application;
+	[self readFrontmostFocus];
+}
+
+// Ends following the focus: another app in front, the app quit, Flycut quits, or the app no
+// longer needs it. A read under way is dropped when it comes back, and the app that comes
+// forward next starts without text in focus until its own focus is read.
+- (void)stopFollowingFocus
+{
+	focusWatchProcess = 0;
+	focusReadGeneration++;
+	focusReadInFlight = NO;
+	focusRereadWanted = NO;
+	frontmostFocusTakesText = NO;
+	if ( focusObserver == NULL )
+		return;
+	AXObserverRef observer = (AXObserverRef)focusObserver;
+	AXUIElementRef application = (AXUIElementRef)focusApplication;
+	AXObserverRemoveNotification(observer, application, kAXFocusedUIElementChangedNotification);
+	AXObserverRemoveNotification(observer, application, kAXFocusedWindowChangedNotification);
+	CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), kCFRunLoopCommonModes);
+	CFRelease(application);
+	CFRelease(observer);
+	focusObserver = NULL;
+	focusApplication = NULL;
+}
+
+// One read at a time, off the main thread; moves during it are read once more after it.
+- (void)readFrontmostFocus
+{
+	if ( focusApplication == NULL || focusReadQueue == NULL )
+		return;
+	if ( focusReadInFlight ) {
+		focusRereadWanted = YES;
+		return;
+	}
+	focusReadInFlight = YES;
+	NSUInteger generation = focusReadGeneration;
+	AXUIElementRef application = (AXUIElementRef)CFRetain(focusApplication);
+	dispatch_async(focusReadQueue, ^{
+		BOOL takesText = NO;
+		@autoreleasepool {
+			takesText = FlycutAXFocusedElementTakesText(application);
+		}
+		CFRelease(application);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self frontmostFocusTakesText:takesText generation:generation];
+		});
+	});
+}
+
+// A read is back, on the main thread. A read for an app no longer followed changes nothing.
+- (void)frontmostFocusTakesText:(BOOL)takesText generation:(NSUInteger)generation
+{
+	if ( generation != focusReadGeneration )
+		return;
+	focusReadInFlight = NO;
+	if ( takesText != frontmostFocusTakesText ) {
+		frontmostFocusTakesText = takesText;
+		[self updatePlainPasteHotKeyRegistration];
+	}
+	if ( focusRereadWanted ) {
+		focusRereadWanted = NO;
+		[self readFrontmostFocus];
+	}
+}
+
 #pragma mark - Plain-text hotkey registration
+
+// While the clipboard holds plain text alone (FlycutPlainPasteAsIs), an app's own command on
+// the plain-text hotkey's keys has no formatting to remove, and Flycut's paste gives the same
+// text; Microsoft Word's "Paste and Match Formatting" even refuses such a clipboard with the
+// alert sound, while Accessibility shows its document as no editable text. So the hotkey
+// stays Flycut's then (-updatePlainPasteHotKeyRegistration). The clipboard poll hands in the
+// clipboard generation it read; for a new one, this asks on the main thread for the clipboard's
+// types and, when they have text and no file, for the types of its items, never for their data.
+// The key press itself waits for nothing. An app whose command on these keys does something
+// else loses it while the clipboard holds plain text alone.
+- (void)plainPasteClipboardMayHaveChanged:(NSInteger)generation
+{
+	if ( plainPasteClipboardChecked && generation == plainPasteClipboardGeneration )
+		return;
+	plainPasteClipboardChecked = YES;
+	plainPasteClipboardGeneration = generation;
+	// Plain text alone needs a text type and no file (FlycutPlainPasteKindForItems), so only
+	// such a clipboard's items are listed: a copy of many files has an item per file.
+	NSArray *types = [jcPasteboard types];
+	BOOL plainOnly = NO;
+	if ( [types containsObject:NSPasteboardTypeString] && ![types containsObject:NSPasteboardTypeFileURL] ) {
+		NSMutableArray *itemTypes = [NSMutableArray array];
+		for ( NSPasteboardItem *item in [jcPasteboard pasteboardItems] )
+			[itemTypes addObject:[item types] ?: @[]];
+		plainOnly = FlycutPlainPasteKindForItems(itemTypes) == FlycutPlainPasteAsIs;
+	}
+	if ( plainOnly == clipboardHoldsPlainTextOnly )
+		return;
+	clipboardHoldsPlainTextOnly = plainOnly;
+	[self updatePlainPasteHotKeyRegistration];
+}
 
 // The one place that decides whether the plain-text hotkey is registered. Its combination
 // is the stored or the factory one; the bezel's and the search window's hotkeys win, and so
-// does a menu command of the app in front on the same keys. Without Accessibility Flycut
+// does a menu command of the app in front on the same keys, while no editable text has that
+// app's keyboard focus (-followFrontmostFocus:) and the clipboard holds more than plain text
+// alone (-plainPasteClipboardMayHaveChanged:). Without Accessibility Flycut
 // cannot paste, so the keys stay the apps'; the permission is asked at each activation
 // (-frontmostApplicationDidChange:, at launch for the app in front). The menus of the app
 // in front are read only while the hotkey can be registered: once per activation, and at
@@ -4917,8 +5109,12 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 		plainPasteAccessibilityTrusted;
 	if ( usable && !frontmostMenusRequested )
 		[self readFrontmostApplicationMenus];
-	// The app in front keeps its own command on the same keys (-frontmostApplicationDidChange:).
-	BOOL wanted = usable && ![self plainPasteHotkeyYieldsToFrontmostApplication:plain];
+	// The app in front keeps its own command on the same keys (-frontmostApplicationDidChange:),
+	// unless editable text has its keyboard focus or the clipboard holds plain text alone; its
+	// focus is followed only while it has such a command.
+	BOOL appHasCommand = usable && [self plainPasteHotkeyYieldsToFrontmostApplication:plain];
+	[self followFrontmostFocus:appHasCommand];
+	BOOL wanted = usable && (!appHasCommand || frontmostFocusTakesText || clipboardHoldsPlainTextOnly);
 	NSInteger modifiers = (NSInteger)SRCocoaToCarbonFlags(plain.flags);
 	if ( plainPasteHotKey != nil ) {
 		if ( wanted && [[plainPasteHotKey keyCombo] keyCode] == plain.code && [[plainPasteHotKey keyCombo] modifiers] == modifiers )
@@ -5690,6 +5886,8 @@ static NSString *FlycutMenuShortcutCacheKey(NSRunningApplication *application)
 	[[SGHotKeyCenter sharedCenter] unregisterHotKey: plainPasteHotKey];
 	[plainPasteHotKey release];
 	plainPasteHotKey = nil;
+	// No focus is followed any more, and a focus read still on its way is dropped.
+	[self stopFollowingFocus];
 	[self hideBezel];
 	[self hideSearchWindow];
 	[[NSDistributedNotificationCenter defaultCenter]

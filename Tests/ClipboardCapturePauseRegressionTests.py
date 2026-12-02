@@ -130,6 +130,13 @@ FIXTURE = r'''
 @implementation FCHeldPasteboard
 - (NSInteger)changeCount { return changeCount; }
 - (NSArray *)types { return types; }
+// One item with every type (-pollPB: asks for the items' types for the plain-text hotkey).
+- (NSArray *)pasteboardItems {
+    if ([types count] == 0) return @[];
+    NSPasteboardItem *item = [[[NSPasteboardItem alloc] init] autorelease];
+    for (NSString *type in types) [item setData:[NSData data] forType:type];
+    return @[item];
+}
 - (NSString *)availableTypeFromArray:(NSArray *)candidates {
     for (NSString *candidate in candidates) if ([types containsObject:candidate]) return candidate;
     return nil;

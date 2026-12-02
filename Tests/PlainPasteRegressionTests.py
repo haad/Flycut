@@ -2,17 +2,22 @@
 """Regression tests for "Paste as plain text" (its global hotkey, Option-Shift-Command-V by default).
 
 The hotkey pastes the CURRENT clipboard without formatting: Flycut puts the clipboard's
-plain text alone on the pasteboard (offered lazily, marked transient), waits until the
-hotkey's modifier keys are up, posts Command-V through the paste transaction's own path,
-and puts the clipboard back once the target app has read the text, or after a timeout;
-never over a newer copy, never as a new clipping.
+plain text alone on the pasteboard (offered lazily, marked transient), posts Command-V
+at once, while the hotkey's keys are still held, through the paste transaction's own path
+(the target brought to the front, the clipboard checked again right before the post;
+Command-down, V-down and V-up carry Command alone), and puts the clipboard back once the
+target app has read the text, or after a timeout; never over a newer copy, never as a new
+clipping.
 
 The app fixture links the production AppController with the shared paste test environment
 (preferences in memory, NSApp nil). The pasteboard is an in-memory, generation-counted
 board holding real NSPasteboardItems, so a lazily provided type reaches the production
-provider when the "target" reads it. The target, the frontmost-app lookup, the live
-modifier state and the Command-V post are fixture stand-ins; SGHotKeyCenter registers
-nothing. The policy fixture compiles FlycutPlainPaste.h alone.
+provider when the "target" reads it. The target, the frontmost-app lookup and the
+Command-V post are fixture stand-ins; the live modifier state (CGEventSourceFlagsState and
++[NSEvent modifierFlags]) reports the hotkey's keys as held where a case says so.
+SGHotKeyCenter registers nothing. A second build of the same fixture replaces the event
+functions instead and runs the real Command-V post. The policy fixture compiles
+FlycutPlainPaste.h alone.
 """
 import pathlib
 import re
@@ -26,6 +31,8 @@ SECRET = "FCPlainPasteMarker-7f3a"
 # Logged once when the clipboard cannot be saved for the restore; it names no content.
 UNSAVED_PLAIN_LOG = ('Paste as plain text: the clipboard could not be saved, '
                      'so the plain text stays on the clipboard')
+# Logged when the clipboard changed after Flycut wrote it and before Command-V.
+OWNERSHIP_LOST_LOG = 'Paste cancelled because the clipboard no longer holds the chosen clipping'
 
 POLICY_FIXTURE = r'''
 #import <AppKit/AppKit.h>
@@ -112,15 +119,58 @@ FIXTURE = r'''
 - (void)hitMainHotKey:(id)hotKey;
 - (void)hitPlainPasteHotKey:(id)hotKey;
 - (void)updatePlainPasteHotKeyRegistration;
-- (NSEventModifierFlags)liveModifierFlags;
 - (void)pollPB:(NSTimer *)timer;
 - (BOOL)accessibilityIsTrusted;
-- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid;
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid until:(BOOL (^)(void))stopped;
 - (NSNotificationCenter *)workspaceNotificationCenter;
 @end
 
 static int beeps;
 void FCTestNSBeep(void) { beeps++; }
+
+// The hotkey's keys (Option-Shift-Command) as the live state reports them while held: every
+// read of CGEventSourceFlagsState (built as FCTestFlagsState) and +[NSEvent modifierFlags].
+static BOOL keysHeld;
+static const CGEventFlags HeldFlags = kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
+CGEventFlags FCTestFlagsState(CGEventSourceStateID state) { (void)state; return keysHeld ? HeldFlags : 0; }
+static NSEventModifierFlags HeldModifierFlags(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    return keysHeld ? (NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagCommand) : 0;
+}
+
+#ifdef FC_REAL_POST
+// The real Command-V post, with the event functions replaced (as in
+// TargetedPasteEventRegressionTests): no event leaves the process. A keyboard event made from
+// the session's state starts with the keys held at that moment, as the real one does.
+typedef struct { pid_t pid; CGEventType type; CGKeyCode keyCode; CGEventFlags flags; BOOL held; } PostedEvent;
+static PostedEvent postedEvents[8];
+static int postedEventCount;
+TISInputSourceRef FCTestCopyLayout(void) {
+    return (TISInputSourceRef)CFRetain((CFTypeRef)@{(id)kTISPropertyUnicodeKeyLayoutData: [NSMutableData dataWithLength:sizeof(UCKeyboardLayout)]});
+}
+TISInputSourceRef FCTestCopyASCIILayout(void) { return NULL; }
+void *FCTestLayoutProperty(TISInputSourceRef source, CFStringRef property) { return (void *)CFDictionaryGetValue((CFDictionaryRef)source, property); }
+UInt8 FCTestKeyboardType(void) { return 41; }
+OSStatus FCTestTranslate(const UCKeyboardLayout *layout, UInt16 code, UInt16 action, UInt32 modifiers, UInt32 keyboardType,
+                         OptionBits options, UInt32 *dead, UniCharCount capacity, UniCharCount *length, UniChar *characters) {
+    (void)layout; (void)action; (void)modifiers; (void)keyboardType; (void)options; (void)capacity;
+    *dead = 0; *length = 1; characters[0] = code == 9 ? 'v' : 'x'; return noErr;
+}
+CGEventSourceRef FCTestCreateSource(CGEventSourceStateID state) { (void)state; return (CGEventSourceRef)CFRetain((CFTypeRef)@{}); }
+CGEventRef FCTestCreateEvent(CGEventSourceRef source, CGKeyCode code, bool down) {
+    (void)source;
+    return (CGEventRef)[@{@"code": @(code), @"type": @(code == kVK_Command ? kCGEventFlagsChanged : (down ? kCGEventKeyDown : kCGEventKeyUp)),
+                          @"flags": @(FCTestFlagsState(kCGEventSourceStateCombinedSessionState))} mutableCopy];
+}
+void FCTestSetFlags(CGEventRef event, CGEventFlags flags) { [(NSMutableDictionary *)event setObject:@(flags) forKey:@"flags"]; }
+Boolean FCTestAXIsProcessTrustedWithOptions(CFDictionaryRef options) { (void)options; return true; }
+void FCTestCGEventPostToPid(pid_t pid, CGEventRef event) {
+    if (postedEventCount >= 8) return;
+    NSDictionary *e = (NSDictionary *)event;
+    postedEvents[postedEventCount++] = (PostedEvent){pid, (CGEventType)[e[@"type"] unsignedIntValue], (CGKeyCode)[e[@"code"] unsignedShortValue],
+                                                     [e[@"flags"] unsignedLongLongValue], keysHeld};
+}
+#endif
 
 static NSString *const Secret = @"FCPlainPasteMarker-7f3a";
 static NSString *const Transient = @"org.nspasteboard.TransientType";
@@ -192,11 +242,12 @@ static NSString *const Concealed = @"org.nspasteboard.ConcealedType";
 
 @interface PlainTarget : NSObject
 @property pid_t pid;
+@property(copy) void (^onActivate)(void);
 @end
 @implementation PlainTarget
 - (pid_t)processIdentifier { return self.pid; }
 - (BOOL)isTerminated { return NO; }
-- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options { (void)options; return YES; }
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options { (void)options; if (self.onActivate) self.onActivate(); return YES; }
 - (NSString *)localizedName { return @"Target"; }
 - (NSString *)bundleIdentifier { return @"org.example.target"; }
 - (NSURL *)bundleURL { return nil; }
@@ -244,9 +295,8 @@ static NSString *const Concealed = @"org.nspasteboard.ConcealedType";
 @interface PlainController : AppController
 @property(retain) PlainTarget *target;
 @property NSInteger posts;
-@property NSInteger heldReads;
-@property NSInteger modifierReads;
-@property NSInteger modifierReadsAtPost;
+@property BOOL keysHeldAtPost;
+@property NSTimeInterval hotkeyTime, postTime;
 @property NSUInteger addedAtPost;
 @property BOOL accessibilityDenied;
 @property double targetReadDelay;  // < 0: the target never reads
@@ -282,8 +332,9 @@ static NSString *const Concealed = @"org.nspasteboard.ConcealedType";
 // workspace or keyboard layout notifications and no Accessibility reads here; Accessibility
 // counts as granted.
 - (BOOL)accessibilityIsTrusted { return YES; }
-- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid {
+- (NSDictionary *)scanMenuShortcutsOfProcess:(pid_t)pid until:(BOOL (^)(void))stopped {
     (void)pid;
+    (void)stopped;
     return @{@"read": @NO, @"complete": @NO, @"elements": @0, @"seconds": @0, @"shortcuts": @[]};
 }
 - (NSNotificationCenter *)workspaceNotificationCenter {
@@ -305,17 +356,17 @@ static NSString *const Concealed = @"org.nspasteboard.ConcealedType";
 // Waits until the clipboard reads queued so far are done; their commits are then on the
 // main queue, not run yet.
 - (void)waitForClipboardReads { dispatch_sync(clipboardReadQueue, ^{}); }
-- (NSEventModifierFlags)liveModifierFlags {
-    self.modifierReads++;
-    return self.modifierReads <= self.heldReads ? (NSEventModifierFlagShift | NSEventModifierFlagCommand) : 0;
-}
 - (BOOL)postCommandVToProcessIdentifier:(pid_t)pid {
     if (pid != self.target.pid) abort();
     if (self.accessibilityDenied) return NO;
+#ifdef FC_REAL_POST
+    if (![super postCommandVToProcessIdentifier:pid]) return NO;
+#endif
     self.posts++;
     self.typesAtPost = [jcPasteboard types];
     self.changeCountAtPost = [jcPasteboard changeCount];
-    self.modifierReadsAtPost = self.modifierReads;
+    self.keysHeldAtPost = keysHeld;
+    self.postTime = [[NSProcessInfo processInfo] systemUptime];
     self.addedAtPost = [((PlainOperator *)flycutOperator).added count];
     if (self.targetReadDelay >= 0) [self performSelector:@selector(targetReads) withObject:nil afterDelay:self.targetReadDelay];
     return YES;
@@ -449,6 +500,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     NSString *mode = @(argv[1]);
     method_setImplementation(class_getInstanceMethod([SGHotKeyCenter class], @selector(registerHotKey:)), (IMP)FakeRegister);
     method_setImplementation(class_getInstanceMethod([SGHotKeyCenter class], @selector(unregisterHotKey:)), (IMP)FakeUnregister);
+    method_setImplementation(class_getClassMethod([NSEvent class], @selector(modifierFlags)), (IMP)HeldModifierFlags);
     PlainBoard *board = [[PlainBoard new] autorelease];
     NSData *rtf = Bytes(@"{\\rtf1 bold}"), *html = Bytes(@"<b>bold</b>");
     NSDictionary *formatted = @{NSPasteboardTypeString: Bytes(Secret), NSPasteboardTypeRTF: rtf, NSPasteboardTypeHTML: html};
@@ -477,9 +529,30 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if ([mode hasPrefix:@"register-"] || [mode isEqual:@"launch-registers"]) return Registration(c, mode);
 
     NSInteger before = board.changeCount;
-    if ([mode isEqual:@"held"]) c.heldReads = 10;
-    if ([mode isEqual:@"early-read"]) { c.heldReads = 15; c.targetReadDelay = -1; }
-    if ([mode isEqual:@"held-too-long"] || [mode isEqual:@"poll-skips-own-write"]) c.heldReads = 1000000;
+    // The hotkey's keys stay down for the whole case.
+    keysHeld = [mode hasPrefix:@"held"] || [mode isEqual:@"early-read"];
+    if ([mode isEqual:@"early-read"] || [mode isEqual:@"poll-skips-own-write"]) c.targetReadDelay = -1;
+    // Another clipboard tool reads the plain text while the target comes to the front, before
+    // Command-V.
+    __block NSString *earlyRead = nil;
+    if ([mode isEqual:@"early-read"]) c.target.onActivate = ^{
+        if (earlyRead == nil) earlyRead = [[[[board pasteboardItems] firstObject] stringForType:NSPasteboardTypeString] copy];
+    };
+    // Mode activation: the target is brought to the front before Command-V. Mode
+    // copy-during-activation: another app's copy lands while the target comes to the front,
+    // after the clipboard was last found to be Flycut's.
+    __block NSInteger activations = 0, postsAtActivation = -1, newerGeneration = -1;
+    NSDictionary *newer = @{NSPasteboardTypeString: Bytes(@"newer copy")};
+    if ([mode isEqual:@"activation"]) c.target.onActivate = ^{
+        activations++;
+        postsAtActivation = c.posts;
+    };
+    if ([mode isEqual:@"copy-during-activation"]) c.target.onActivate = ^{
+        if (newerGeneration < 0) {
+            [board copyRepresentations:newer];
+            newerGeneration = board.changeCount;
+        }
+    };
     if ([mode isEqual:@"ax-denied"]) c.accessibilityDenied = YES;
     if ([mode isEqual:@"read-late"]) c.targetReadDelay = 1.0;
     if ([mode isEqual:@"no-read"] || [mode isEqual:@"newer-copy"] || [mode isEqual:@"bezel-supersedes"] ||
@@ -495,7 +568,31 @@ int main(int argc, const char **argv) { @autoreleasepool {
         [c waitForClipboardReads];
     }
 
+    c.hotkeyTime = [[NSProcessInfo processInfo] systemUptime];
     [c hitPlainPasteHotKey:nil];
+
+#ifdef FC_REAL_POST
+    if ([mode isEqual:@"held-command-only"]) {
+        // Command-V goes out while the keys are held, and carries Command alone (the
+        // device-dependent bit of the left Command key included), whatever is held.
+        SpinUntil(^BOOL { return postedEventCount >= 4; }, 1.0);
+        if (postedEventCount != 4 || c.posts != 1) { fprintf(stderr, "%d events posted\n", postedEventCount); return 130; }
+        CGEventType types[] = {kCGEventFlagsChanged, kCGEventKeyDown, kCGEventKeyUp, kCGEventFlagsChanged};
+        CGKeyCode codes[] = {kVK_Command, 9, 9, kVK_Command};
+        for (int i = 0; i < 4; i++) {
+            if (postedEvents[i].pid != c.target.pid || postedEvents[i].type != types[i] || postedEvents[i].keyCode != codes[i]) return 131;
+            if (!postedEvents[i].held) return 132;
+        }
+        for (int i = 0; i < 3; i++)
+            if (postedEvents[i].flags != (kCGEventFlagMaskCommand | 0x000008)) {
+                fprintf(stderr, "event %d posted with flags 0x%llx\n", i, (unsigned long long)postedEvents[i].flags);
+                return 133;
+            }
+        SpinUntil(^BOOL { return ![[board types] containsObject:Transient]; }, 3.0);
+        if (![c.pastedText isEqual:Secret] || ![[board representations] isEqual:original] || [c ownsTransaction] || beeps != 0) return 134;
+        return 0;
+    }
+#endif
 
     if ([mode isEqual:@"image"] || [mode isEqual:@"files"] || [mode isEqual:@"empty"] || [mode isEqual:@"bezel-open"] ||
         [mode isEqual:@"flycut-frontmost"]) {
@@ -559,14 +656,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if ([op.added count] != addedBefore) return 32;
         return 0;
     }
-    if ([mode isEqual:@"held-too-long"]) {
-        Spin(0.5);
-        if (c.posts != 0 || ![[board types] containsObject:Transient]) return 40;
-        Spin(3.2);
-        if (c.posts != 0) return 41;
-        if (![[board representations] isEqual:original] || [c ownsTransaction]) { fprintf(stderr, "not restored after the hotkey was held too long\n"); return 42; }
-        // The dropped paste says so: one log line (checked by the test) and the alert sound.
-        if (beeps != 1) { fprintf(stderr, "%d beeps after the hotkey was held too long\n", beeps); return 43; }
+    if ([mode isEqual:@"held-long"]) {
+        // Keys held for longer than any wait would take: one paste, no alert sound, the
+        // clipboard back, nothing left pending.
+        Spin(3.6);
+        if (c.posts != 1 || beeps != 0) { fprintf(stderr, "posts %ld, %d beeps with the keys held long\n", (long)c.posts, beeps); return 40; }
+        if (![c.pastedText isEqual:Secret]) return 41;
+        if (![[board representations] isEqual:original] || [c ownsTransaction]) { fprintf(stderr, "not restored with the keys held long\n"); return 42; }
         return 0;
     }
     if ([mode isEqual:@"newer-copy"]) {
@@ -615,10 +711,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if ([mode isEqual:@"early-read"]) {
         // Another clipboard tool reads the plain text before Command-V; the target's own
         // read then goes unseen, so the clipboard waits for the timeout.
-        Spin(0.1);
-        NSPasteboardItem *item = [[board pasteboardItems] firstObject];
-        if (![[item types] containsObject:Transient] || ![[item stringForType:NSPasteboardTypeString] isEqual:Secret]) return 62;
         SpinUntil(^BOOL { return c.posts > 0; }, 3.0);
+        if (![earlyRead isEqual:Secret]) return 62;
         if (c.posts != 1 || !SameSet(c.typesAtPost, @[NSPasteboardTypeString, Transient])) { fprintf(stderr, "restored before the paste\n"); return 63; }
         Spin(1.0);
         if (![[board types] containsObject:Transient]) { fprintf(stderr, "an early read cut the wait short\n"); return 64; }
@@ -659,6 +753,23 @@ int main(int argc, const char **argv) { @autoreleasepool {
         }
         return 0;
     }
+    if ([mode isEqual:@"copy-during-activation"]) {
+        // The clipboard is checked again right before Command-V: no paste, an alert sound,
+        // and the newer copy stays as it is.
+        SpinUntil(^BOOL { return ![c ownsTransaction]; }, 2.0);
+        Spin(0.3);
+        if (newerGeneration < 0) return 140;  // precondition: the target was brought to the front
+        if (c.posts != 0 || beeps != 1) {
+            fprintf(stderr, "posts %ld, %d beeps after a copy while the target came to the front\n", (long)c.posts, beeps);
+            return 141;
+        }
+        if (board.changeCount != newerGeneration || ![[board representations] isEqual:newer]) {
+            fprintf(stderr, "the newer copy was overwritten\n");
+            return 142;
+        }
+        if ([c ownsTransaction]) return 143;
+        return 0;
+    }
     if ([mode isEqual:@"ax-denied"]) {
         SpinUntil(^BOOL { return ![c ownsTransaction]; }, 1.0);
         if (c.posts != 0) return 70;
@@ -670,11 +781,20 @@ int main(int argc, const char **argv) { @autoreleasepool {
     // Timers of a background test process can fire 0.1 s late; wait for the outcome.
     SpinUntil(^BOOL { return c.posts > 0 && ![[board types] containsObject:Transient]; }, 3.0);
     if (beeps != 0 || c.posts != 1) { fprintf(stderr, "beeps %d posts %ld\n", beeps, (long)c.posts); return 80; }
+    if ([mode isEqual:@"activation"] && (activations != 1 || postsAtActivation != 0)) {
+        fprintf(stderr, "%ld activations, %ld posts before the activation\n", (long)activations, (long)postsAtActivation);
+        return 95;
+    }
     NSArray *expected = [mode isEqual:@"concealed-formatted"] ? @[NSPasteboardTypeString, Transient, Concealed] : @[NSPasteboardTypeString, Transient];
     if (!SameSet(c.typesAtPost, expected)) { fprintf(stderr, "types at the paste: %s\n", [[c.typesAtPost description] UTF8String]); return 81; }
     if (![c.pastedText isEqual:Secret]) { fprintf(stderr, "the target read %s\n", c.pastedText ? "other text" : "nothing"); return 82; }
     if (c.changeCountAtPost != before + 1) return 83;
-    if ([mode isEqual:@"held"] && c.modifierReadsAtPost != 11) { fprintf(stderr, "posted after %ld modifier reads\n", (long)c.modifierReadsAtPost); return 84; }
+    // With the keys still held: at once (the activation's settle time, plus a background
+    // process's timer lag), not after their release.
+    if ([mode isEqual:@"held"] && (!c.keysHeldAtPost || c.postTime - c.hotkeyTime > 1.0)) {
+        fprintf(stderr, "posted %.2f s after the hotkey, keys held: %d\n", c.postTime - c.hotkeyTime, c.keysHeldAtPost);
+        return 84;
+    }
     if (![[board representations] isEqual:original]) { fprintf(stderr, "clipboard not restored: %s\n", [[[board types] description] UTF8String]); return 85; }
     if (board.changeCount != before + 2 || [c ownsTransaction]) return 86;
     // Flycut never read the plain text it offered; the one read of an unseen copy is the
@@ -728,11 +848,21 @@ def method_body(source: str, signature: str) -> str:
         i += 1
 
 
+LIVE_STATE_FLAGS = ('-DNSBeep=FCTestNSBeep', '-DCGEventSourceFlagsState=FCTestFlagsState')
+POST_FLAGS = ('-DFC_REAL_POST=1', '-DAXIsProcessTrustedWithOptions=FCTestAXIsProcessTrustedWithOptions',
+              '-DCGEventPostToPid=FCTestCGEventPostToPid', '-DTISCopyCurrentKeyboardLayoutInputSource=FCTestCopyLayout',
+              '-DTISCopyCurrentASCIICapableKeyboardLayoutInputSource=FCTestCopyASCIILayout',
+              '-DTISGetInputSourceProperty=FCTestLayoutProperty', '-DLMGetKbdType=FCTestKeyboardType',
+              '-DUCKeyTranslate=FCTestTranslate', '-DCGEventSourceCreate=FCTestCreateSource',
+              '-DCGEventCreateKeyboardEvent=FCTestCreateEvent', '-DCGEventSetFlags=FCTestSetFlags')
+
+
 class PlainPasteRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         fixture = FIXTURE.replace('/*LAUNCH_OBSERVATION*/', launch_observation((ROOT / 'AppController.m').read_text()))
-        cls.binary = build_fixture(fixture, 'PlainPasteFixture', extra_flags=('-DNSBeep=FCTestNSBeep',))
+        cls.binary = build_fixture(fixture, 'PlainPasteFixture', extra_flags=LIVE_STATE_FLAGS)
+        cls.post_binary = build_fixture(fixture, 'PlainPastePostFixture', extra_flags=LIVE_STATE_FLAGS + POST_FLAGS)
         cls.temp = tempfile.TemporaryDirectory(prefix='flycut-plain-policy-')
         source = pathlib.Path(cls.temp.name) / 'Policy.m'
         source.write_text(POLICY_FIXTURE)
@@ -747,8 +877,8 @@ class PlainPasteRegressionTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def check(self, mode):
-        run = run_fixture(self.binary, mode)
+    def check(self, mode, binary=None):
+        run = run_fixture(binary or self.binary, mode)
         output = run.stdout + run.stderr
         self.assertEqual(run.returncode, 0, output)
         # Clipboard contents never reach a log line.
@@ -798,18 +928,29 @@ class PlainPasteRegressionTests(unittest.TestCase):
         self.check('empty')
 
     # Timing of the paste and of the restore.
-    def test_command_v_waits_until_the_modifiers_are_released(self):
+    def test_command_v_goes_out_at_once_while_the_hotkeys_keys_are_held(self):
         self.check('held')
 
-    def test_held_modifiers_cancel_after_a_limit_and_restore(self):
-        run = self.check('held-too-long')
-        self.assertIn("Paste as plain text cancelled: the hotkey's modifier keys stayed down", run.stderr)
+    def test_command_v_carries_only_command_while_the_keys_are_held(self):
+        self.check('held-command-only', self.post_binary)
+
+    def test_keys_held_long_still_paste_once_and_cancel_nothing(self):
+        run = self.check('held-long')
+        self.assertNotIn('Paste as plain text cancelled', run.stderr)
 
     def test_restore_waits_for_the_target_apps_read(self):
         self.check('read-late')
 
     def test_a_read_before_the_paste_does_not_count_as_the_paste(self):
         self.check('early-read')
+
+    # Checks the plain-text paste shares with every paste from the history.
+    def test_the_target_app_comes_to_the_front_before_command_v(self):
+        self.check('activation')
+
+    def test_a_copy_made_while_the_target_comes_to_the_front_is_never_pasted_over(self):
+        run = self.check('copy-during-activation')
+        self.assertEqual(run.stderr.count(OWNERSHIP_LOST_LOG), 1, run.stderr)
 
     def test_restore_after_a_timeout_when_nothing_reads(self):
         self.check('no-read')
@@ -929,18 +1070,38 @@ class PlainPasteRegressionTests(unittest.TestCase):
                          'record it once more, and the app you copied from is no longer the owner of the clipboard.')
         self.assertEqual(paragraphs[3],
                          'Flycut leaves this hotkey to the app in front when one of that app\'s menu commands uses the same '
-                         'keys: in TextEdit, Mail, Notes and Safari, Option-Shift-Command-V stays their own "Paste and Match '
-                         'Style", and in the Finder its "Paste Exactly". In apps without such a command, such as Terminal, '
-                         'Firefox and VS Code, Flycut\'s paste runs. To know, Flycut reads the keyboard shortcuts in the menus '
-                         'of the app in front each time an app comes to the front, never the menu titles; this needs the '
+                         'keys, unless the keyboard focus is in text you can edit: in TextEdit, Mail, Notes and Safari, '
+                         'Option-Shift-Command-V then stays their own "Paste and Match Style", and in a Finder window its '
+                         '"Paste Item Exactly". In a text field or a document you can edit, such as the Finder\'s field for a '
+                         'new file name, Flycut\'s paste runs in those apps too; in a password field, such an app keeps its own '
+                         'command. While the clipboard holds plain text and nothing else, with no formatting, link, file or '
+                         'other data, Flycut\'s paste runs in those apps wherever the keyboard focus is, also in a password '
+                         'field: their "Paste and Match Style" would have no formatting to remove, and Microsoft Word\'s '
+                         '"Paste and Match Formatting" refuses such text with the alert sound. In a Finder window, "Paste '
+                         'Item Exactly" then does not get these keys. With anything else on the clipboard, the app keeps its '
+                         'command as described above. Flycut notices a new copy within about a second. '
+                         'In apps without such a command, such as Terminal, Firefox and VS Code, Flycut\'s paste runs '
+                         'wherever the keyboard focus is. To know, Flycut reads the keyboard shortcuts in the menus of the app in front each time an app '
+                         'comes to the front, never the menu titles, and in an app with such a command, what kind of element '
+                         'has the keyboard focus (a text field, a document, a list), never its text or name; this needs the '
                          'Accessibility permission. Without it Flycut cannot paste, so it leaves this hotkey to the apps; '
                          'once you allow it, Flycut takes the hotkey the next time you switch to another app.')
         self.assertEqual(paragraphs[4],
                          'Shortcuts that are not in an app\'s menus are invisible to Flycut, such as those of web pages (Google '
                          'Docs) or VS Code\'s own keybindings; there, Flycut\'s hotkey wins while it is set. The first time an '
                          'app comes to the front after it or Flycut started, reading its menus takes a moment (up to a quarter '
-                         'of a second in the apps tried), and a key press in that moment still goes to Flycut. If an app '
-                         'changes its menus while it is in front, Flycut notices the next time the app comes to the front.')
+                         'of a second in the apps tried), and a key press in that moment still goes to Flycut. An app that '
+                         'is busy at that moment, as one that has just started can be, may not answer in time: Flycut then '
+                         'asks it again up to four times over the next few seconds, and until an answer comes, a key press goes '
+                         'to Flycut as well. If an app '
+                         'changes its menus while it is in front, Flycut notices the next time the app comes to the front. '
+                         'In an app with such a command, Flycut reads what has the keyboard focus whenever it moves, which '
+                         'takes a moment. Unless the clipboard holds plain text and nothing else, a key press right after '
+                         'the focus moved can therefore still go where it went before, and one right after such an app comes to '
+                         'the front can go to the app\'s own command, also in a text field; an app whose keyboard focus Flycut '
+                         'cannot follow keeps its own command then, also in text fields, and in an app that does not report '
+                         'where its focus moves, what had the focus when it came to the front decides until it comes to the '
+                         'front again.')
         self.assertEqual(paragraphs[5],
                          'On a new install Flycut no longer uses Shift-Command-V, so it does what each app makes of it again: '
                          'the paste without formatting of Google Docs, Chrome and Firefox, "Paste as Quotation" in Mail, '

@@ -42,6 +42,8 @@ void FCFixtureBeep(void) { }   // NSBeep, built with -DNSBeep=FCFixtureBeep: nev
 - (NSInteger)declareTypes:(id)types owner:(id)owner {
     self.changeCount++; self.value=nil; return self.changeCount;
 }
+// The clipboard poll asks for the types first (the plain-text hotkey follows the clipboard's kind).
+- (NSArray *)types { return self.value ? @[NSPasteboardTypeString] : @[]; }
 - (NSInteger)clearContents { return [self declareTypes:nil owner:nil]; }
 - (BOOL)setString:(NSString *)value forType:(id)type {
     BOOL fail=self.writeFails;

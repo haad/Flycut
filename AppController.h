@@ -39,10 +39,29 @@
 	NSString					*frontmostMenuShortcutKey;
 	NSUInteger					menuScanGeneration;
 	NSRunningApplication		*frontmostMenuApplication;
-	// The menus of the app in front were asked for since its activation.
+	// The menus of the app in front were asked for since its activation, and how many times
+	// they were asked for again after a read without an answer or cut short.
 	BOOL						frontmostMenusRequested;
+	NSUInteger					frontmostMenuRereads;
 	// Accessibility granted, as asked at the last activation.
 	BOOL						plainPasteAccessibilityTrusted;
+	// The keyboard focus of the app in front, followed while that app has its own menu
+	// command on the plain-text hotkey's keys (-followFrontmostFocus:): its AXObserver and
+	// application element, the process followed (or tried) since its activation, the reads.
+	CFTypeRef					focusObserver;
+	CFTypeRef					focusApplication;
+	pid_t						focusWatchProcess;
+	dispatch_queue_t			focusReadQueue;
+	NSUInteger					focusReadGeneration;
+	BOOL						focusReadInFlight;
+	BOOL						focusRereadWanted;
+	// Editable text has the focus there, as last read (NO until a read says so).
+	BOOL						frontmostFocusTakesText;
+	// The clipboard holds plain text alone, as -pollPB: last saw it, and the clipboard
+	// generation it saw (-plainPasteClipboardMayHaveChanged:).
+	BOOL						clipboardHoldsPlainTextOnly;
+	BOOL						plainPasteClipboardChecked;
+	NSInteger					plainPasteClipboardGeneration;
 	SRRecorderControl			*searchRecorder;
 	// Built in code under the bezel's (-buildPlainPasteHotkeyRow).
 	SRRecorderControl			*plainPasteRecorder;

@@ -8,10 +8,11 @@
 
 // "Paste as plain text" gives way to an app whose own menus use its keys: Apple's "Paste and
 // Match Style" on Option-Shift-Command-V in TextEdit, Mail, Notes and Safari, or the Finder's
-// "Paste Exactly". While such an app is in front, Flycut releases the hotkey, so the app's
-// command runs. Flycut finds out by reading the menu bar of the app in front through the
-// Accessibility API: the key-equivalent attributes only, never a title or any other text
-// (menus name windows, documents and accounts). Nothing of it is stored but the key
+// "Paste Item Exactly". While such an app is in front and no editable text has its keyboard
+// focus (FlycutFocusedText.h), Flycut releases the hotkey, so the app's command runs. Flycut
+// finds out by reading the menu bar of the app in front through the Accessibility API: the
+// key-equivalent attributes only, never a title or any other text (menus name windows,
+// documents and accounts). Nothing of it is stored but the key
 // equivalents, in memory.
 //
 // A menu item's key equivalent, as read: @[character, virtual key, AX modifiers], each NSNull
@@ -102,28 +103,37 @@ static inline NSString *FlycutMenuCharacterForKeyCode(NSInteger keyCode)
 }
 
 // Reads the given attributes of one element: their values in order, NSNull where the element
-// has none, nil when the element does not answer.
-typedef NSArray *(^FlycutMenuValuesReader)(id element, NSArray *attributes);
+// has none, nil when the element does not answer. *timedOut says whether the request ran into
+// the messaging timeout: the app was busy, and a new read can find more.
+typedef NSArray *(^FlycutMenuValuesReader)(id element, NSArray *attributes, BOOL *timedOut);
 
 // Walks the menu bar of an application element depth first, in menu order (the Edit menu
 // comes early), with one request per element, and stops after budget seconds or elementLimit
-// elements. Result: "read" (the menu bar was read), "complete", "elements" (menu bar elements
-// read), "seconds" and "shortcuts" (every key equivalent found).
+// elements, or before the next element once stop (if given) says so. Result: "read" (the menu
+// bar was read), "complete", "elements" (menu bar elements read), "seconds", "shortcuts" (every
+// key equivalent found), "timedOut" (a request, the menu bar's or an element's, ran into the
+// messaging timeout) and "stopped" (stop ended the walk).
 static inline NSDictionary *FlycutScanMenuShortcuts(id application, FlycutMenuValuesReader read, NSTimeInterval budget,
-                                                    NSUInteger elementLimit)
+                                                    NSUInteger elementLimit, BOOL (^stop)(void))
 {
 	NSTimeInterval start = [[NSProcessInfo processInfo] systemUptime];
-	NSArray *bar = read(application, @[(NSString *)kAXMenuBarAttribute]);
+	BOOL timedOut = NO;
+	NSArray *bar = read(application, @[(NSString *)kAXMenuBarAttribute], &timedOut);
 	id menuBar = [bar count] == 1 ? bar[0] : nil;
 	if (menuBar == nil || menuBar == [NSNull null])
-		return @{@"read": @NO, @"complete": @NO, @"elements": @0, @"shortcuts": @[],
+		return @{@"read": @NO, @"complete": @NO, @"elements": @0, @"shortcuts": @[], @"timedOut": @(timedOut), @"stopped": @NO,
 		         @"seconds": @([[NSProcessInfo processInfo] systemUptime] - start)};
 	NSArray *attributes = FlycutMenuScanAttributes();
 	NSMutableArray *pending = [NSMutableArray arrayWithObject:menuBar];
 	NSMutableArray *shortcuts = [NSMutableArray array];
 	NSUInteger elements = 0;
-	BOOL complete = YES;
+	BOOL complete = YES, stopped = NO;
 	while ([pending count] > 0) {
+		if (stop != nil && stop()) {
+			complete = NO;
+			stopped = YES;
+			break;
+		}
 		if (elements >= elementLimit || [[NSProcessInfo processInfo] systemUptime] - start >= budget) {
 			complete = NO;
 			break;
@@ -131,7 +141,10 @@ static inline NSDictionary *FlycutScanMenuShortcuts(id application, FlycutMenuVa
 		id element = [[[pending lastObject] retain] autorelease];
 		[pending removeLastObject];
 		elements++;
-		NSArray *values = read(element, attributes);
+		BOOL late = NO;
+		NSArray *values = read(element, attributes, &late);
+		if (late)
+			timedOut = YES;
 		if ([values count] != [attributes count])
 			continue;
 		id children = values[0];
@@ -142,19 +155,24 @@ static inline NSDictionary *FlycutScanMenuShortcuts(id application, FlycutMenuVa
 			[shortcuts addObject:@[values[1], values[2], values[3]]];
 	}
 	return @{@"read": @YES, @"complete": @(complete), @"elements": @(elements), @"shortcuts": shortcuts,
-	         @"seconds": @([[NSProcessInfo processInfo] systemUptime] - start)};
+	         @"timedOut": @(timedOut), @"stopped": @(stopped), @"seconds": @([[NSProcessInfo processInfo] systemUptime] - start)};
 }
 
 // The longest Flycut waits for one answer of the app in front (one element's request).
 static const float FlycutMenuScanMessagingTimeout = 0.1f;
 
 // The reader for AXUIElements: one AXUIElementCopyMultipleAttributeValues request per element.
-static inline NSArray *FlycutAXReadMenuValues(id element, NSArray *attributes)
+// A request that runs into the messaging timeout fails with kAXErrorCannotComplete; timedOut
+// may be NULL.
+static inline NSArray *FlycutAXReadMenuValues(id element, NSArray *attributes, BOOL *timedOut)
 {
 	AXUIElementRef reference = (AXUIElementRef)element;
 	AXUIElementSetMessagingTimeout(reference, FlycutMenuScanMessagingTimeout);
 	CFArrayRef values = NULL;
-	if (AXUIElementCopyMultipleAttributeValues(reference, (CFArrayRef)attributes, 0, &values) != kAXErrorSuccess || values == NULL)
+	AXError error = AXUIElementCopyMultipleAttributeValues(reference, (CFArrayRef)attributes, 0, &values);
+	if (timedOut != NULL)
+		*timedOut = error == kAXErrorCannotComplete;
+	if (error != kAXErrorSuccess || values == NULL)
 		return nil;
 	NSMutableArray *result = [NSMutableArray arrayWithCapacity:[(NSArray *)values count]];
 	for (id value in (NSArray *)values) {
