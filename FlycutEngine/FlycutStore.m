@@ -76,8 +76,16 @@
 
 // Add a clipping
 -(bool) addClipping:(NSString *)clipping ofType:(NSString *)type fromAppLocalizedName:(NSString *)appLocalizedName fromAppBundleURL:(NSString *)bundleURL atTimestamp:(int) timestamp{
+    return [self addClipping:clipping ofType:type fromAppLocalizedName:appLocalizedName fromAppBundleURL:bundleURL atTimestamp:timestamp withRichData:nil];
+}
+
+-(bool) addClipping:(NSString *)clipping ofType:(NSString *)type fromAppLocalizedName:(NSString *)appLocalizedName fromAppBundleURL:(NSString *)bundleURL atTimestamp:(NSInteger) timestamp withRichData:(NSDictionary *)richData{
+    return nil != [self insertClipping:clipping ofType:type fromAppLocalizedName:appLocalizedName fromAppBundleURL:bundleURL atTimestamp:timestamp withRichData:richData atIndex:0];
+}
+
+-(FlycutClipping *) insertClipping:(NSString *)clipping ofType:(NSString *)type fromAppLocalizedName:(NSString *)appLocalizedName fromAppBundleURL:(NSString *)bundleURL atTimestamp:(NSInteger) timestamp withRichData:(NSDictionary *)richData atIndex:(int)index{
     if ([clipping length] == 0) {
-        return NO;
+        return nil;
     }
     // Clipping object
     FlycutClipping * newClipping;
@@ -88,17 +96,22 @@
 									   withAppLocalizedName:appLocalizedName
 										   withAppBundleURL:bundleURL
 											  withTimestamp:timestamp];
-	
-	[self addClipping:newClipping];
-	
-	[newClipping release];
-	return YES;
+	[newClipping setRichData:richData];
+
+	[self insertClipping:newClipping atIndex:index];
+
+	return [newClipping autorelease];
 }
 
 -(bool) addImageClippingWithHash:(NSString *)hash imageSize:(NSSize)size imageType:(NSString *)imageType fromAppLocalizedName:(NSString *)appLocalizedName fromAppBundleURL:(NSString *)bundleURL atTimestamp:(NSInteger)timestamp
 {
+    return nil != [self insertImageClippingWithHash:hash imageSize:size imageType:imageType fromAppLocalizedName:appLocalizedName fromAppBundleURL:bundleURL atTimestamp:timestamp atIndex:0];
+}
+
+-(FlycutClipping *) insertImageClippingWithHash:(NSString *)hash imageSize:(NSSize)size imageType:(NSString *)imageType fromAppLocalizedName:(NSString *)appLocalizedName fromAppBundleURL:(NSString *)bundleURL atTimestamp:(NSInteger)timestamp atIndex:(int)index
+{
     if (!hash || [hash length] == 0)
-        return NO;
+        return nil;
 
     FlycutClipping *newClipping = [[FlycutClipping alloc] initWithImageHash:hash
                                                              withImageSize:size
@@ -107,9 +120,8 @@
                                                        withAppLocalizedName:appLocalizedName
                                                            withAppBundleURL:bundleURL
                                                               withTimestamp:timestamp];
-    [self addClipping:newClipping];
-    [newClipping release];
-    return YES;
+    [self insertClipping:newClipping atIndex:index];
+    return [newClipping autorelease];
 }
 
 -(bool) removeDuplicates{
@@ -154,6 +166,27 @@
 	[self delegateEndUpdates];
 }
 
+-(bool) setRichData:(NSDictionary *)richData forClippingAtPosition:(int)index
+{
+	if ( index < 0 || index >= [jcList count] )
+		return NO;
+	FlycutClipping *clipping = [jcList objectAtIndex:index];
+	if ( [clipping isImageClipping] )
+		return NO;
+
+	NSDictionary *oldRichData = [[clipping richData] retain];
+	[clipping setRichData:richData];
+	bool changed = ! ( oldRichData == [clipping richData] || [oldRichData isEqual:[clipping richData]] );
+	[oldRichData release];
+
+	if ( changed ) {
+		[self delegateBeginUpdates];
+		[self delegateReloadClippingAtIndex:index];
+		[self delegateEndUpdates];
+	}
+	return changed;
+}
+
 -(void) addClipping:(NSString *)clipping ofType:(NSString *)type withPBCount:(int *)pbCount
 {
     [self addClipping:clipping ofType:type fromAppLocalizedName:@"PBCount" fromAppBundleURL:nil atTimestamp:0];
@@ -166,6 +199,9 @@
     for ( int i = (int)[jcList count] ; i > 0 ; i-- )
 	{
 		[self delegateWillDeleteClippingAtIndex:(i-1)];
+		// Remove each entry before the next callback, so that callback sees only
+		// the clippings that are still listed (duplicates included).
+		[jcList removeObjectAtIndex:(i-1)];
         [self delegateDeleteClippingAtIndex:(i-1)];
 	}
 
@@ -191,6 +227,23 @@
     [self delegateDeleteClippingAtIndex:index];
 
     [self delegateEndUpdates];
+}
+
+-(NSArray *) clippingsSnapshot
+{
+	return [[jcList copy] autorelease];
+}
+
+-(void) restoreClippingsSnapshot:(NSArray *)clippings
+{
+	if ( clippings == nil )
+		return;
+	[self delegateBeginUpdates];
+	[jcList setArray:clippings];
+	modifiedSinceLastSaveStore = YES;
+	for ( int i = 0 ; i < (int)[jcList count] ; i++ )
+		[self delegateReloadClippingAtIndex:i];
+	[self delegateEndUpdates];
 }
 
 -(void) clippingMoveToTop:(int)index
@@ -328,6 +381,15 @@
 	}
 }
 
+-(NSDictionary *) clippingRichDataAtPosition:(int)index
+{
+	if ( index >= [jcList count] ) {
+		return nil;
+	} else {
+		return [[jcList objectAtIndex:index] richData];
+	}
+}
+
 -(NSString *) clippingDisplayStringAtPosition:(int)index
 {
     return [[jcList objectAtIndex:index] displayString];
@@ -362,6 +424,51 @@
     return returnArray;
 }
 
+// The words of a search that has whitespace, longest first; nil for a search without
+// whitespace.
+static NSArray *FlycutSearchWords(NSString *search)
+{
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    if ([search rangeOfCharacterFromSet:spaces].location == NSNotFound)
+        return nil;
+    NSMutableArray *words = [NSMutableArray array];
+    for (NSString *word in [search componentsSeparatedByCharactersInSet:spaces])
+        if ([word length] > 0)
+            [words addObject:word];
+    [words sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [@([b length]) compare:@([a length])];
+    }];
+    return words;
+}
+
+// Whether a search can match whitespace that the joined text leaves out or changes: one
+// that starts or ends with whitespace or holds a line break. Any other match in the text
+// is also a match in the joined text.
+static BOOL FlycutSearchCanMatchDroppedWhitespace(NSString *search)
+{
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger length = [search length];
+    return length > 0 && ([spaces characterIsMember:[search characterAtIndex:0]] ||
+                          [spaces characterIsMember:[search characterAtIndex:length - 1]] ||
+                          [search rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound);
+}
+
+// A text clipping matches a search when its text contains it. A search with whitespace
+// (`words` not nil) also matches the text joined into one line the way its row shows it,
+// so text that a row shows across a line break is found, in the whole text. A text that
+// lacks the longest word can contain neither, so it is passed over after one search.
+static BOOL FlycutTextClippingMatches(FlycutClipping *clipping, NSString *contents, NSString *search,
+                                      NSArray *words, BOOL alsoText)
+{
+    if (words == nil)
+        return [contents rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound;
+    if ([words count] > 0 && [contents rangeOfString:words[0] options:NSCaseInsensitiveSearch].location == NSNotFound)
+        return NO;
+    if (alsoText && [contents rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+        return YES;
+    return [[clipping searchableContents] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 -(NSArray *) previousDisplayStrings:(int)howMany
 {
     return [self previousDisplayStrings:howMany containing:nil];
@@ -376,7 +483,9 @@
     FlycutClipping *aClipping;
 
     if (nil != search && search.length > 0) {
-        subArray = [jcList copy];
+        NSArray *words = FlycutSearchWords(search);
+        BOOL alsoText = FlycutSearchCanMatchDroppedWhitespace(search);
+        subArray = [[jcList copy] autorelease];
         enumerator = [subArray objectEnumerator];
         int index = 0;
         while ( aClipping = [enumerator nextObject] ) {
@@ -388,7 +497,7 @@
                 if ([[aClipping displayString] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
                     matches = YES;
             } else {
-                if ([[self clippingContentsAtPosition:index] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+                if (FlycutTextClippingMatches(aClipping, [self clippingContentsAtPosition:index], search, words, alsoText))
                     matches = YES;
             }
             if (matches) {
@@ -424,7 +533,9 @@
     FlycutClipping *aClipping;
 
     if (nil != search && search.length > 0) {
-        subArray = [jcList copy];
+        NSArray *words = FlycutSearchWords(search);
+        BOOL alsoText = FlycutSearchCanMatchDroppedWhitespace(search);
+        subArray = [[jcList copy] autorelease];
         enumerator = [subArray objectEnumerator];
         int index = 0;
         while ( aClipping = [enumerator nextObject] ) {
@@ -436,7 +547,7 @@
                 if ([[aClipping displayString] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
                     matches = YES;
             } else {
-                if ([[self clippingContentsAtPosition:index] rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound)
+                if (FlycutTextClippingMatches(aClipping, [self clippingContentsAtPosition:index], search, words, alsoText))
                     matches = YES;
             }
             if (matches) {
