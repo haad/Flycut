@@ -22,13 +22,49 @@
 
 @class SGHotKey;
 @class FlycutClipping;
+@class FlycutListController;
+@class FCClipboardCatchUp;
 
 @interface AppController : NSResponder <NSMenuDelegate, NSApplicationDelegate, FlycutStoreDelegate, FlycutOperatorDelegate, BezelWindowDelegate> {
     BezelWindow					*bezel;
 	SGHotKey					*mainHotKey;
 	IBOutlet SRRecorderControl	*mainRecorder;
 	SGHotKey					*searchHotKey;
+	// "Paste as plain text" (-updatePlainPasteHotKeyRegistration).
+	SGHotKey					*plainPasteHotKey;
+	// The key equivalents of the apps' menus, read for the plain-text hotkey
+	// (-frontmostApplicationDidChange:), and the app in front (nil: Flycut or none).
+	dispatch_queue_t			menuScanQueue;
+	NSMutableDictionary			*menuShortcutCache;
+	NSString					*frontmostMenuShortcutKey;
+	NSUInteger					menuScanGeneration;
+	NSRunningApplication		*frontmostMenuApplication;
+	// The menus of the app in front were asked for since its activation, and how many times
+	// they were asked for again after a read without an answer or cut short.
+	BOOL						frontmostMenusRequested;
+	NSUInteger					frontmostMenuRereads;
+	// Accessibility granted, as asked at the last activation.
+	BOOL						plainPasteAccessibilityTrusted;
+	// The keyboard focus of the app in front, followed while that app has its own menu
+	// command on the plain-text hotkey's keys (-followFrontmostFocus:): its AXObserver and
+	// application element, the process followed (or tried) since its activation, the reads.
+	CFTypeRef					focusObserver;
+	CFTypeRef					focusApplication;
+	pid_t						focusWatchProcess;
+	dispatch_queue_t			focusReadQueue;
+	NSUInteger					focusReadGeneration;
+	BOOL						focusReadInFlight;
+	BOOL						focusRereadWanted;
+	// Editable text has the focus there, as last read (NO until a read says so).
+	BOOL						frontmostFocusTakesText;
+	// The clipboard holds plain text alone, as -pollPB: last saw it, and the clipboard
+	// generation it saw (-plainPasteClipboardMayHaveChanged:).
+	BOOL						clipboardHoldsPlainTextOnly;
+	BOOL						plainPasteClipboardChecked;
+	NSInteger					plainPasteClipboardGeneration;
 	SRRecorderControl			*searchRecorder;
+	// Built in code under the bezel's (-buildPlainPasteHotkeyRow).
+	SRRecorderControl			*plainPasteRecorder;
 	IBOutlet NSPanel			*prefsPanel;
 	IBOutlet NSTextView			*acknowledgementsView;
 	IBOutlet NSBox			  *appearancePanel;
@@ -36,6 +72,11 @@
 	SRKeyCodeTransformer        *srTransformer;
 	BOOL						isBezelDisplayed;
 	BOOL						isBezelPinned;
+	BOOL						bezelSelectionFinished;	// the shown bezel was pasted or cancelled
+	BOOL						isMenuOpen;
+	NSUInteger nextPasteTransactionGeneration;
+	id currentPasteTransaction;
+	BOOL						hasShownAccessibilityExplanationThisSession;
 	NSString					*currentKeycodeCharacter;
     NSDateFormatter*            dateFormat;
 	
@@ -44,17 +85,28 @@
 	NSSearchField				*searchWindowSearchField;
 	NSTableView					*searchWindowTableView;
 	NSArray						*searchResults;
+	NSArray *searchResultClippings;
 	BOOL						isSearchWindowDisplayed;
-
-    NSArray *settingsSyncList;
 
     FlycutOperator				*flycutOperator;
 
     // Status item -- the little icon in the menu bar
     NSStatusItem *statusItem;
-    NSString *statusItemText;
-    NSImage *statusItemImage;
-    
+    id statusItemMouseDownMonitor;
+    // When the mouse-down monitor last finished with a press (seconds since startup).
+    NSTimeInterval statusItemMouseDownHandledAt;
+    // A press in another display's menu bar moves the list there; while the status item's
+    // window has not got there yet, the list waits (-waitForStatusItemOnDisplayOfPress:).
+    BOOL listWaitsForStatusItem;
+    BOOL listOpensBelowPress;
+    NSPoint listMovePressPoint;
+    NSMenuItem *clipboardTrackingMenuItem;
+    NSButton *menuIconCustomColorsCheckbox;
+    NSColorWell *menuIconActiveColorWell;
+    NSColorWell *menuIconPausedColorWell;
+    NSImageView *menuIconActivePreview;
+    NSImageView *menuIconPausedPreview;
+
     IBOutlet NSTextField *savingSectionLabel;
     IBOutlet NSTextField *saveFromBezelToLabel;
     IBOutlet NSTextField *forgottenItemLabel;
@@ -64,11 +116,14 @@
     IBOutlet NSButton *autoSaveToLocationButton;
     // The menu attatched to same
     IBOutlet NSMenu *jcMenu;
-    int jcMenuBaseItemsCount;
+    // The list the status item opens (search, favorites, history, commands).
+    FlycutListController *listController;
+    // The search field of the status menu in MainMenu.nib. The menu-bar list has its own;
+    // the outlet stays because loading the nib sets it.
     IBOutlet NSSearchField *searchBox;
-    NSResponder *menuFirstResponder;
     dispatch_queue_t clipboardReadQueue;
-    NSRunningApplication *currentRunningApplication;
+    FCClipboardCatchUp *clipboardCatchUp; // -captureClipboardChangeNow waits for this poll's reads
+    BOOL bezelClosesKeepingFlycutShown;   // -closeBezelKeepingFlycutShown is ordering the bezel out
     NSEvent *menuOpenEvent;
     IBOutlet NSSlider * heightSlider;
     IBOutlet NSSlider * widthSlider;
@@ -82,31 +137,34 @@
     NSNumber *pbCount;
     //stores PasteboardCount for internal Flycut pasteboard actions so they don't trigger any events
     NSNumber *pbBlockCount;
+    // The last clipboard generation Flycut decided on: captured or skipped by a poll's filter,
+    // or ignored on purpose (launch: the clipboard found at start; resume: copies made while paused)
+    NSInteger pbDecidedGeneration;
     // Advanced whenever clipboard capture is paused or resumed; a capture commits only in the epoch it started in
     NSUInteger clipboardCaptureEpoch;
     //Preferences
 	NSDictionary *standardPreferences;
     int jcDisplayNum;
 	BOOL needBezelUpdate;
-	BOOL needMenuUpdate;
 }
 
 // Basic functionality
 -(void) pollPB:(NSTimer *)timer;
 -(void) addClipToPasteboard:(NSString*)pbFullText;
--(void) addImageClipToPasteboard:(FlycutClipping *)clipping;
+-(BOOL) addImageClipToPasteboard:(FlycutClipping *)clipping;
+-(void) addClipToPasteboard:(NSString*)pbFullText withRichData:(NSDictionary *)richData;
 -(void) setPBBlockCount:(NSNumber *)newPBBlockCount;
 -(void) hideApp;
 -(void) fakeCommandV;
 -(IBAction)clearClippingList:(id)sender;
 -(IBAction)mergeClippingList:(id)sender;
--(void)controlTextDidChange:(NSNotification *)aNotification;
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)fieldEditor doCommandBySelector:(SEL)commandSelector;
--(IBAction)searchItems:(id)sender;
 
 // Hotkey related
 -(void)hitMainHotKey:(SGHotKey *)hotKey;
 -(void)hitSearchHotKey:(SGHotKey *)hotKey;
+-(void)hitPlainPasteHotKey:(SGHotKey *)hotKey;
+-(void)updatePlainPasteHotKeyRegistration;
 -(IBAction)toggleSearchHotKey:(id)sender;
 
 // Search window related
@@ -128,8 +186,6 @@
 -(void) windowDidResignKey:(NSNotification *)notification;
 
 // Menu related
--(void) updateMenu;
--(IBAction) processMenuClippingSelection:(id)sender;
 -(IBAction) activateAndOrderFrontStandardAboutPanel:(id)sender;
 
 // Preference related
@@ -140,13 +196,14 @@
 -(IBAction) setBezelAlpha:(id)sender;
 -(IBAction) setBezelHeight:(id)sender;
 -(IBAction) setBezelWidth:(id)sender;
--(IBAction) switchMenuIcon:(id)sender;
+-(void)updateMenuBarIcon;
+-(IBAction)toggleClipboardTracking:(id)sender;
+-(IBAction)toggleMenuIconCustomColors:(id)sender;
+-(IBAction)setActiveMenuIconColor:(id)sender;
+-(IBAction)setPausedMenuIconColor:(id)sender;
 -(IBAction) toggleLoadOnStartup:(id)sender;
 -(IBAction) toggleMainHotKey:(id)sender;
 -(IBAction) recheckAccessibility:(id)sender;
--(IBAction) toggleICloudSyncSettings:(id)sender;
--(IBAction) toggleICloudSyncClippings:(id)sender;
--(IBAction) setSavePreference:(id)sender;
 -(void) setHotKeyPreferenceForRecorder:(SRRecorderControl *)aRecorder;
 
 @end
